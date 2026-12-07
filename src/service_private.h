@@ -58,6 +58,22 @@ namespace randomx {
 		// from ServicePrivate::lruClock_. Used to implement least-recently-
 		// used eviction across slots. Not a wall-clock value.
 		uint64_t lastUsed = 0;
+		// Incremented every time this slot's cache/dataset is rebuilt for a
+		// new seed. A worker VM remembers the generation it was last bound
+		// at, so it re-binds after an in-place reseed of the slot it is
+		// already pointing at. That matters in light (cache-only) mode with
+		// JIT, where the VM holds code compiled from the cache's superscalar
+		// programs and would otherwise keep hashing with the evicted seed.
+		uint64_t generation = 0;
+	};
+
+	// RandomX variants this service can compute. The cache and dataset are
+	// identical for both, so every seed slot serves either variant; only the
+	// virtual machine differs (RANDOMX_FLAG_V2).
+	enum Algorithm : int {
+		AlgorithmRx0 = 0,
+		AlgorithmRx2 = 1,
+		AlgorithmCount = 2,
 	};
 
 	struct ServicePrivate {
@@ -66,11 +82,13 @@ namespace randomx {
 		// (main.cpp's -seeds flag) doesn't specify one explicitly.
 		static const size_t DefaultSeedSlots = 3;
 
-		ServicePrivate(Service& svc, int threads, int flags, size_t seedSlots = DefaultSeedSlots)
+		ServicePrivate(Service& svc, int threads, int flags, size_t seedSlots = DefaultSeedSlots, int defaultAlgorithm = AlgorithmRx0)
 			:
 			server_([&svc, threads] { return new ThreadPool(svc, threads); }),
 			threads_(threads),
 			initialized_(false),
+			hashes_(0),
+			defaultAlgorithm_(defaultAlgorithm),
 			currentSlot_(0),
 			lruClock_(0)
 		{
@@ -82,6 +100,10 @@ namespace randomx {
 			if (autoFlags) {
 				flags = randomx_get_flags() | RANDOMX_FLAG_FULL_MEM | RANDOMX_FLAG_LARGE_PAGES;
 			}
+			// The variant is chosen per request, never service-wide: flags_
+			// describes memory and CPU features only, and RANDOMX_FLAG_V2 is
+			// added when the rx/2 virtual machines are created.
+			flags &= ~RANDOMX_FLAG_V2;
 
 			// Probe allocation behavior using the first slot; the same flags
 			// are then reused (without re-probing) for the remaining slots,
@@ -182,8 +204,11 @@ namespace randomx {
 		randomx_flags flags_;
 		size_t threads_;
 		std::string origin_;
-		bool initialized_;
+		// Read by request handlers without slotsMutex_, written under it.
+		std::atomic<bool> initialized_;
 		std::atomic<uint64_t> hashes_;
+		// Variant used when a request carries no RandomX-Algorithm header.
+		int defaultAlgorithm_;
 
 		// Index of the most-recently activated slot. Used for backward
 		// compatibility with requests/clients that don't send a

@@ -42,11 +42,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace randomx {
 
-#define SERVICE_ALGORITHM "rx/0"
 #define SERVICE_MAX_BATCH_SIZE (256u)
 #define HEADER_ACCEPT "Accept"
 #define HEADER_CONTENT "Content-Type"
 #define HEADER_RANDOMX_SEED "RandomX-Seed"
+#define HEADER_RANDOMX_ALGORITHM "RandomX-Algorithm"
 #define HEADER_ORIGIN "Origin"
 #define HEADER_REFERER "Referer"
 #define BINARY_FORMAT "application/x.randomx+bin"
@@ -64,28 +64,46 @@ namespace randomx {
 
 	}
 
-	randomx_vm* Service::createMachine() const {
-		auto* machine = randomx_create_vm(data_->flags_, data_->slots_[0].cache, data_->slots_[0].dataset);
+	randomx_vm* Service::createMachine(int algorithm) const {
+		int flags = data_->flags_;
+		if (algorithm == AlgorithmRx2) {
+			flags |= RANDOMX_FLAG_V2;
+		}
+		auto* machine = randomx_create_vm((randomx_flags)flags, data_->slots_[0].cache, data_->slots_[0].dataset);
+		if (machine == nullptr && (flags & RANDOMX_FLAG_LARGE_PAGES)) {
+			// The scratchpad could not be placed in large pages (the pool
+			// is typically sized for the datasets only). Fall back to
+			// regular pages for this machine instead of refusing to start.
+			flags &= ~RANDOMX_FLAG_LARGE_PAGES;
+			machine = randomx_create_vm((randomx_flags)flags, data_->slots_[0].cache, data_->slots_[0].dataset);
+		}
 		if (machine == nullptr) {
 			throw std::runtime_error("randomx_create_vm failed");
 		}
 		return machine;
 	}
 
-	void Service::destroyMachine(randomx_vm* machine) const {
-		randomx_destroy_vm(machine);
+	int Service::parseAlgorithm(const std::string& name) {
+		std::string lower(name);
+		for (char& c : lower) {
+			c = (char)std::tolower((unsigned char)c);
+		}
+		if (lower == "rx/0") {
+			return AlgorithmRx0;
+		}
+		if (lower == "rx/2") {
+			return AlgorithmRx2;
+		}
+		return -1;
 	}
 
-	void Service::refreshMachine(randomx_vm* machine) const {
-		// NOTE: superseded by bindWorkerToSlot's cheap per-request VM
-		// re-pointing (see thread_pool.cpp's ThreadPool::reseed) -- kept
-		// only because it's still part of this class's public API surface;
-		// no current caller invokes this. Left hardcoded to slot 0 since
-		// it has no real caller to reason about beyond that.
-		if (data_->flags_ & RANDOMX_FLAG_FULL_MEM) {
-			randomx_vm_set_dataset(machine, data_->slots_[0].dataset);
-		} else {
-			randomx_vm_set_cache(machine, data_->slots_[0].cache);
+	const char* Service::algorithmName(int algorithm) {
+		return algorithm == AlgorithmRx2 ? "rx/2" : "rx/0";
+	}
+
+	void Service::destroyMachine(randomx_vm* machine) const {
+		if (machine != nullptr) {
+			randomx_destroy_vm(machine);
 		}
 	}
 
@@ -126,7 +144,8 @@ namespace randomx {
 		if (req.has_header(HEADER_ORIGIN) && req.get_header_value(HEADER_ORIGIN) == data_->origin_) {
 			res.set_header("Access-Control-Allow-Origin", data_->origin_);
 			res.set_header("Access-Control-Allow-Methods", method);
-			res.set_header("Access-Control-Allow-Headers", HEADER_ACCEPT ", " HEADER_CONTENT ", " HEADER_RANDOMX_SEED);
+			res.set_header("Access-Control-Allow-Headers", HEADER_ACCEPT ", " HEADER_CONTENT ", " HEADER_RANDOMX_SEED ", " HEADER_RANDOMX_ALGORITHM);
+			res.set_header("Access-Control-Expose-Headers", HEADER_RANDOMX_ALGORITHM);
 			res.set_header("Access-Control-Max-Age", "120");
 			return true;
 		}
@@ -229,7 +248,8 @@ namespace randomx {
 	}
 
 	bool Service::checkSeed(const httplib::Request& req) {
-		return resolveSlotForRequest(req) >= 0;
+		uint64_t generation;
+		return resolveSlotForRequest(req, generation) >= 0;
 	}
 
 	// touchSeed / reinitSlot implement the actual multi-seed-slot logic.
@@ -297,22 +317,24 @@ namespace randomx {
 			s.seedHex = seedHex;
 			s.initialized = true;
 			s.lastUsed = ++data_->lruClock_;
+			++s.generation;
 			data_->currentSlot_ = slot;
 			data_->initialized_ = true;
 		}
 	}
 
-	int Service::resolveSlotForRequest(const httplib::Request& req) {
+	int Service::resolveSlotForRequest(const httplib::Request& req, uint64_t& generation) {
 		std::lock_guard<std::mutex> lock(data_->slotsMutex_);
 		if (req.has_header(HEADER_RANDOMX_SEED)) {
 			auto seed = req.get_header_value(HEADER_RANDOMX_SEED);
 			for (char& c : seed) {
-				c = std::tolower(c);
+				c = (char)std::tolower((unsigned char)c);
 			}
 			for (size_t i = 0; i < data_->slots_.size(); ++i) {
 				auto& slot = data_->slots_[i];
 				if (slot.initialized && slot.seedHex == seed) {
 					slot.lastUsed = ++data_->lruClock_;
+					generation = slot.generation;
 					return (int)i;
 				}
 			}
@@ -323,22 +345,44 @@ namespace randomx {
 		// there was only ever one seed to fall back to.
 		auto& current = data_->slots_[data_->currentSlot_];
 		if (current.initialized) {
+			generation = current.generation;
 			return (int)data_->currentSlot_;
 		}
 		return -1;
 	}
 
-	void Service::bindWorkerToSlot(ServiceWorker& worker, int slot) const {
-		if (worker.currentSlot_ == slot) {
-			return;
+	randomx_vm* Service::bindWorkerToSlot(ServiceWorker& worker, int algorithm, int slot, uint64_t generation) const {
+		randomx_vm* vm = worker.vms_[algorithm];
+		if (worker.vmSlot_[algorithm] == slot && worker.vmGeneration_[algorithm] == generation) {
+			return vm;
 		}
 		auto& s = data_->slots_[slot];
 		if (data_->flags_ & RANDOMX_FLAG_FULL_MEM) {
-			randomx_vm_set_dataset(worker.vm_, s.dataset);
+			randomx_vm_set_dataset(vm, s.dataset);
 		} else {
-			randomx_vm_set_cache(worker.vm_, s.cache);
+			randomx_vm_set_cache(vm, s.cache);
 		}
-		worker.currentSlot_ = slot;
+		worker.vmSlot_[algorithm] = slot;
+		worker.vmGeneration_[algorithm] = generation;
+		return vm;
+	}
+
+	// Picks the RandomX variant for a /hash or /batch request: the
+	// RandomX-Algorithm header if present, the service default otherwise.
+	// Responds 400 and returns -1 for a variant this service doesn't know,
+	// so a client asking for something else never gets a hash of the wrong
+	// kind back. The chosen variant is echoed in the response header.
+	static int resolveAlgorithm(const httplib::Request& req, httplib::Response& res, int defaultAlgorithm) {
+		int algorithm = defaultAlgorithm;
+		if (req.has_header(HEADER_RANDOMX_ALGORITHM)) {
+			algorithm = Service::parseAlgorithm(req.get_header_value(HEADER_RANDOMX_ALGORITHM));
+			if (algorithm < 0) {
+				res.status = 400;
+				return -1;
+			}
+		}
+		res.set_header(HEADER_RANDOMX_ALGORITHM, Service::algorithmName(algorithm));
+		return algorithm;
 	}
 
 	void Service::enableLog() {
@@ -402,8 +446,9 @@ namespace randomx {
 		}
 	}
 
-	Service::Service(size_t threads, int flags, size_t seedSlots) :
-		data_(new ServicePrivate(*this, threads, flags, seedSlots == 0 ? ServicePrivate::DefaultSeedSlots : seedSlots))
+	Service::Service(size_t threads, int flags, size_t seedSlots, int defaultAlgorithm) :
+		data_(new ServicePrivate(*this, threads, flags, seedSlots == 0 ? ServicePrivate::DefaultSeedSlots : seedSlots,
+			defaultAlgorithm == AlgorithmRx2 ? AlgorithmRx2 : AlgorithmRx0))
 	{
 		auto options = [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
 			if (!allowCors("POST", req, res)) {
@@ -420,26 +465,31 @@ namespace randomx {
 				std::stringstream info;
 				info << "{\n";
 				info << "	\"randomx_service\": \"v" RANDOMX_SERVICE_VERSION "\",\n";
-				info << "	\"algorithm\": \"" SERVICE_ALGORITHM "\",\n";
+				// "algorithm" is the variant used when a request doesn't
+				// name one; "algorithms" is everything a request may ask
+				// for with the RandomX-Algorithm header. Clients that
+				// predate rx/2 only read the former.
+				info << "	\"algorithm\": \"" << algorithmName(data_->defaultAlgorithm_) << "\",\n";
+				info << "	\"algorithms\": [\"rx/0\", \"rx/2\"],\n";
 				info << "	\"threads\": " << data_->threads_ << ",\n";
 				info << "	\"seed\": ";
-				// Backward-compatible: "seed" keeps reporting a single hex
-				// string (the most-recently-activated slot's seed) or null,
-				// exactly like the pre-multi-slot wire format, so existing
-				// clients (e.g. go-xmr-lib's RXVerifier.Info()) keep
-				// working unchanged.
-				if (data_->initialized_) {
-					info << "\"" << data_->slots_[data_->currentSlot_].seedHex << "\"";
-				}
-				else {
-					info << "null";
-				}
-				// New, additive field: every currently-primed seed across
-				// all slots, in most-recently-used-first order. New
-				// clients can use this to discover multi-seed support;
-				// old clients simply ignore the unknown field.
-				info << ",\n	\"seeds\": [";
 				{
+					// Slot state is written by /seed on other workers.
+					std::lock_guard<std::mutex> lock(data_->slotsMutex_);
+					// Backward-compatible: "seed" keeps reporting a single
+					// hex string (the most-recently-activated slot's seed)
+					// or null, exactly like the pre-multi-slot wire format.
+					// A slot being reseeded right now is reported as null.
+					const auto& current = data_->slots_[data_->currentSlot_];
+					if (current.initialized) {
+						info << "\"" << current.seedHex << "\"";
+					}
+					else {
+						info << "null";
+					}
+					// Every currently-primed seed across all slots, in
+					// most-recently-used-first order.
+					info << ",\n	\"seeds\": [";
 					std::vector<size_t> order;
 					for (size_t i = 0; i < data_->slots_.size(); ++i) {
 						if (data_->slots_[i].initialized) {
@@ -485,14 +535,19 @@ namespace randomx {
 				if (!readRequestBody(req, res, body)) {
 					return;
 				}
-				int slot = resolveSlotForRequest(req);
+				int algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
+				if (algorithm < 0) {
+					return;
+				}
+				uint64_t generation = 0;
+				int slot = resolveSlotForRequest(req, generation);
 				if (slot < 0) {
 					res.status = 422;
 					return;
 				}
-				bindWorkerToSlot(w, slot);
+				randomx_vm* vm = bindWorkerToSlot(w, algorithm, slot, generation);
 				RandomxHash hash;
-				randomx_calculate_hash(w.vm_, body.data(), body.size(), hash.data());
+				randomx_calculate_hash(vm, body.data(), body.size(), hash.data());
 				data_->hashes_.fetch_add(1);
 				outputBody(req, res, hash);
 			})
@@ -506,19 +561,24 @@ namespace randomx {
 				if (!readRequestBatch(req, res, batch)) {
 					return;
 				}
-				int slot = resolveSlotForRequest(req);
+				int algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
+				if (algorithm < 0) {
+					return;
+				}
+				uint64_t generation = 0;
+				int slot = resolveSlotForRequest(req, generation);
 				if (slot < 0) {
 					res.status = 422;
 					return;
 				}
-				bindWorkerToSlot(w, slot);
+				randomx_vm* vm = bindWorkerToSlot(w, algorithm, slot, generation);
 				std::vector<RandomxHash> hashes;
 				hashes.resize(batch.size());
-				randomx_calculate_hash_first(w.vm_, batch[0].data(), batch[0].size());
-				for (int i = 1; i < batch.size(); ++i) {
-					randomx_calculate_hash_next(w.vm_, batch[i].data(), batch[i].size(), hashes[i - 1].data());
+				randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
+				for (size_t i = 1; i < batch.size(); ++i) {
+					randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
 				}
-				randomx_calculate_hash_last(w.vm_, hashes.back().data());
+				randomx_calculate_hash_last(vm, hashes.back().data());
 				data_->hashes_.fetch_add(hashes.size());
 				outputBody(req, res, hashes);
 			})

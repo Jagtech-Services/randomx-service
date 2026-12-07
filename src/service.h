@@ -30,8 +30,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <string>
 #include <memory>
+#include <cstdint>
 
-#define RANDOMX_SERVICE_VERSION "1.0.2"
+#define RANDOMX_SERVICE_VERSION "1.1.0"
 
 namespace httplib {
 	struct Request;
@@ -50,12 +51,17 @@ namespace randomx {
 		// seedSlots: number of concurrently-held seed/cache/dataset slots
 		// (default ServicePrivate::DefaultSeedSlots, i.e. 3). See -seeds in
 		// main.cpp.
-		Service(size_t threads, int flags, size_t seedSlots = 0);
+		// defaultAlgorithm: variant used for requests without a
+		// RandomX-Algorithm header, as returned by parseAlgorithm(). See
+		// -algo in main.cpp.
+		Service(size_t threads, int flags, size_t seedSlots = 0, int defaultAlgorithm = 0);
 		~Service();
 		bool run(const char* hostname, int port);
-		randomx_vm* createMachine() const;
+		// Creates a virtual machine for the given variant (0 = rx/0,
+		// 1 = rx/2). It is not bound to a usable seed until
+		// bindWorkerToSlot() points it at one.
+		randomx_vm* createMachine(int algorithm) const;
 		void destroyMachine(randomx_vm* machine) const;
-		void refreshMachine(randomx_vm* machine) const;
 
 		// Multi-seed slot management (see doc/API.md and service_private.h
 		// for the eviction policy). Returns true if seed bytes were not
@@ -75,11 +81,20 @@ namespace randomx {
 		// present) doesn't match any currently-primed slot. If no header is
 		// present, resolves to the most-recently-activated slot (matches
 		// pre-multi-slot behavior for single-seed clients).
-		int resolveSlotForRequest(const httplib::Request& req);
-		// Points a worker's VM at the given slot's cache/dataset, skipping
-		// the (cheap, but non-free) randomx_vm_set_cache/dataset call if the
-		// worker's VM is already pointed there.
-		void bindWorkerToSlot(ServiceWorker& worker, int slot) const;
+		// generation receives the slot's reseed counter as of the lookup;
+		// pass it on to bindWorkerToSlot().
+		int resolveSlotForRequest(const httplib::Request& req, uint64_t& generation);
+
+		// Points the worker's VM for the given variant at the given slot's
+		// cache/dataset and returns it, skipping the (cheap, but non-free)
+		// randomx_vm_set_cache/dataset call if that VM is already pointed at
+		// the same generation of the slot.
+		randomx_vm* bindWorkerToSlot(ServiceWorker& worker, int algorithm, int slot, uint64_t generation) const;
+
+		// Maps "rx/0" / "rx/2" (case-insensitive) to the variant index used
+		// by this class, or -1 if the name is not a supported algorithm.
+		static int parseAlgorithm(const std::string& name);
+		static const char* algorithmName(int algorithm);
 
 		bool checkSeed(const httplib::Request& req);
 		void setOrigin(const std::string& origin);
