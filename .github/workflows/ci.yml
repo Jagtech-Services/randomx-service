@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+
+      # RandomX's own reference vectors (v1 and v2) for the pinned submodule.
+      - name: RandomX library tests
+        run: ./build/RandomX/randomx-tests
+
+      # The service's tests run the real HTTP server in-process, cache-only.
+      - name: Service tests
+        run: ctest --test-dir build --output-on-failure
