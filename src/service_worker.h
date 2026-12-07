@@ -58,19 +58,22 @@ namespace randomx {
 		// concurrent reseed() calls.
 		void setIdle(bool idle);
 
-		randomx_vm* vm_;
+		// One virtual machine per RandomX variant (indexed by Algorithm).
+		randomx_vm* vms_[2];
 		ThreadPool& pool_;
 		bool idle_;
 		std::condition_variable cond_;
 		std::mutex mutex_;
 		unsigned id_;
-		// Which seed slot vm_ is currently pointed at (-1 = not yet bound
-		// to any particular slot beyond the initial slot 0 given at
-		// creation). Lets Service::bindWorkerToSlot skip a redundant
+		// Which seed slot each VM is currently pointed at (-1 = not yet
+		// bound), and the slot generation it was bound at. Lets
+		// Service::bindWorkerToSlot skip a redundant
 		// randomx_vm_set_cache/dataset call when consecutive jobs on this
-		// worker use the same slot. Only ever read/written by the worker's
-		// own thread while it is processing a job, so no locking is needed.
-		int currentSlot_ = -1;
+		// worker use the same slot and that slot has not been reseeded in
+		// between. Only ever read/written by the worker's own thread while
+		// it is processing a job, so no locking is needed.
+		int vmSlot_[2] = { -1, -1 };
+		uint64_t vmGeneration_[2] = { 0, 0 };
 	};
 
 }

@@ -71,3 +71,17 @@ add_test(NAME reseed_deadlock_regression COMMAND randomx-service-reseed-test)
 # The test enforces its own ~30s hard watchdog internally; give ctest a
 # little extra headroom on top of that before it also steps in.
 set_tests_properties(reseed_deadlock_regression PROPERTIES TIMEOUT 45)
+
+# RandomX v1 (rx/0) and v2 (rx/2) reference vectors through the real HTTP
+# server, including variant selection and in-place reseeds.
+add_executable(randomx-service-algorithms-test
+src/test_algorithms.cpp
+src/service.cpp
+src/service_worker.cpp
+src/thread_pool.cpp)
+set_property(TARGET randomx-service-algorithms-test PROPERTY CXX_STANDARD 11)
+target_link_libraries(randomx-service-algorithms-test
+  PRIVATE randomx
+  PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME algorithm_reference_vectors COMMAND randomx-service-algorithms-test)
+set_tests_properties(algorithm_reference_vectors PROPERTIES TIMEOUT 300)

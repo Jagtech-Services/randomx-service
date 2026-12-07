@@ -40,13 +40,14 @@ void printUsage(const char* exe) {
 		<< "  -threads <number>  Use a specific number of threads (default: all CPU threads)" << std::endl
 		<< "  -flags <number>    Use specific RandomX flags (default: auto)" << std::endl
 		<< "  -seeds <number>    Number of concurrently-held seed/cache/dataset slots (default: 3)" << std::endl
+		<< "  -algo <string>     Algorithm for requests that do not name one: rx/0 or rx/2 (default: rx/0)" << std::endl
 		<< "  -origin <string>   Allow cross-origin requests from a specific web page" << std::endl
 		<< "  -log               Log all HTTP requests to stdout" << std::endl
 		<< "  -help              Display this message" << std::endl;
 }
 
 int main(int argc, char** argv) {
-	std::string host, origin;
+	std::string host, origin, algo;
 	int port, threads, flags, seeds;
 	bool help, log;
 
@@ -55,6 +56,7 @@ int main(int argc, char** argv) {
 	readIntOption("-threads", argc, argv, threads, randomx::Service::getMachineThreads());
 	readIntOption("-flags", argc, argv, flags, randomx::Service::getAutoFlags());
 	readIntOption("-seeds", argc, argv, seeds, (int)randomx::Service::getDefaultSeedSlots());
+	readStringOption("-algo", argc, argv, algo, "rx/0");
 	readStringOption("-origin", argc, argv, origin, "");
 	readOption("-log", argc, argv, log);
 	readOption("-help", argc, argv, help);
@@ -69,10 +71,17 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
+	int algorithm = randomx::Service::parseAlgorithm(algo);
+	if (algorithm < 0) {
+		std::cout << "ERROR: -algo must be rx/0 or rx/2" << std::endl;
+		return 1;
+	}
+
 	try {
 		std::cout << "Initializing service..." << std::endl;
-		randomx::Service svc(threads, flags, (size_t)seeds);
-		std::cout << "Threads: " << threads << ", Flags: " << svc.getFlags() << ", Seed slots: " << seeds << std::endl;
+		randomx::Service svc(threads, flags, (size_t)seeds, algorithm);
+		std::cout << "Threads: " << threads << ", Flags: " << svc.getFlags() << ", Seed slots: " << seeds
+			<< ", Default algorithm: " << randomx::Service::algorithmName(algorithm) << std::endl;
 		if (!origin.empty()) {
 			std::cout << "Setting origin to " << origin << std::endl;
 			svc.setOrigin(origin);
