@@ -95,6 +95,8 @@ Supported options:
   -help              Display this message
 ```
 
+`-log` writes one line for each request: the client's address, the method and the path (percent-decoded) in double quotes, the status, the size of the response body and the `Referer` in double quotes. In the two quoted fields every byte outside printable ASCII, the double quote and the backslash are written as `\xHH`, so a request cannot add a line to the log or end a field early.
+
 `-threads` is the number of hash workers (hashes computed at once) and of threads that initialize a dataset; it does not limit the number of connections. `-flags` takes the sum of the `randomx_flags` values from [randomx.h](RandomX/src/randomx.h) that describe memory and CPU features; they are used as given, without the fallbacks of the automatic flags (see Memory above). `RANDOMX_FLAG_V2` (128) is ignored there: the variant is chosen per request.
 
 ## Testing
@@ -112,7 +114,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `many_connections`: 1024 concurrent keep-alive connections with 2 hash workers;
 * `slot_builds`: what is served while a slot builds, `/seed` requests joining a build, a failed build, and least-recently-used eviction;
 * `seed_being_built`: hashes for a seed that is being built are answered `403` or `422` at once and leave no connection behind, and a client that then sends the seed and retries gets its hash from a single build;
-* `http_hardening`: malformed, ambiguous and oversized requests (chunk sizes, `Content-Length`, `Transfer-Encoding`, long request lines and headers, malformed header lines and bare LFs, bodies over 20000 bytes, empty inputs);
+* `http_hardening`: malformed, ambiguous and oversized requests (chunk sizes, `Content-Length`, `Transfer-Encoding`, long request lines and headers, malformed request lines and header lines, bare CRs and LFs, bodies over 20000 bytes, empty inputs);
 * `oversized_bodies`: a declared body over 20000 bytes is a `413` at once, and clients that keep sending one are cut off without the body being read;
 * `status_lines`: every status the service sends has its own reason phrase (`411 Length Required`, `414 URI Too Long`, ...);
 * `request_smuggling`: a `GET`, `HEAD`, `OPTIONS` or `DELETE` with a body is a `400` and closes the connection, so a request hidden in that body is never served;
@@ -121,6 +123,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `slow_clients`: clients that send their requests slowly, never finish them, or do not read their responses do not delay anyone else;
 * `build_nice`: a build runs at the nice value set with `-build-nice` (10 above the rest of the service by default, unchanged with 0), and no other thread's priority changes;
 * `empty_seed`: the empty seed, also as the first seed, is hashed like any other (in light mode with the JIT compiler it used to get wrong hashes);
+* `access_log`: the access log holds one well-formed line for each request, whatever its path and `Referer` hold;
 * `abandoned_requests`: queued hashes of clients that went away are skipped, and clients still connected are answered, also when they closed their sending side together with their last request (pipelined or not).
 
 CI also runs them under ThreadSanitizer, under AddressSanitizer with UndefinedBehaviorSanitizer, and in an optimized build with assertions enabled (the Release build compiles them out, RandomX's included). To do the same locally, configure a separate build directory, for example:

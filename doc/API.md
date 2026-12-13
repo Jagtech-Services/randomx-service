@@ -10,6 +10,7 @@ Deadlines:
 * a client may close only its sending side (a half-close) after its last request and still read every answer, including those of requests it pipelined before it, provided the end of its stream has already arrived when the service has read that last request, as it has when both come in one TCP segment. An end of stream that arrives later cannot be told apart from a client that has gone away: the request is then dropped as above if it has waited 1 second when a hash worker gets to it. A client that wants its answers should keep its sending side open until it has them
 
 Limits that apply to every request:
+* the request line is a method, the request target and `HTTP/1.1` or `HTTP/1.0`, with one space between them. The target holds visible ASCII characters only (anything else percent-encoded, as RFC 3986 asks): a space, a control character (a bare CR too) or a byte above 0x7e in it is a `400 Bad Request`
 * the request line (method, URI, version and the CRLF that ends it) may hold at most 256 bytes; otherwise `414 URI Too Long`
 * up to four empty lines (CRLF) before a request line are skipped, as some clients send one after a body; more are a `400 Bad Request`
 * a header line may hold at most 8 KiB and a request at most 100 header fields; otherwise `400 Bad Request`

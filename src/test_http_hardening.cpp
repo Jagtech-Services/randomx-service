@@ -383,6 +383,46 @@ namespace {
 		expectAlive("empty lines before a request");
 	}
 
+	// The request line is a method, a target and a version with one space
+	// between them, and the target holds visible ASCII only. A target used
+	// to take any byte up to the LF: lines ending in a bare CR made one
+	// request with a long target here (a 404, connection kept) where a
+	// proxy that ends lines at a CR sees two requests.
+	void requestTargets() {
+		const std::string rest = " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		expectRefusedLine("GET /info HTTP/1.1\rHost: 127.0.0.1\r\rGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+			"request whose first lines end in a bare CR");
+		expectRefusedLine("GET /in\rfo" + rest, "CR in the request target");
+		expectRefusedLine("GET /in fo" + rest, "space in the request target");
+		expectRefusedLine("GET /in\tfo" + rest, "tab in the request target");
+		expectRefusedLine("GET /in\x7f" "fo" + rest, "DEL in the request target");
+		expectRefusedLine("GET /in\x80" "fo" + rest, "byte 0x80 in the request target");
+		expectRefusedLine("GET /in\xc3\xa9" + rest, "UTF-8 in the request target");
+		expectRefusedLine(std::string("GET /in") + '\0' + "fo" + rest, "NUL in the request target");
+		expectRefusedLine("GET /info?a=\x01" + rest, "control character in the query");
+		expectRefusedLine("GET /info?a=b c" + rest, "space in the query");
+		expectRefusedLine("GET  /info" + rest, "two spaces after the method");
+		expectRefusedLine("GET /info  HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "two spaces before the version");
+		expectRefusedLine("GET /info HTTP/1.1 \r\nHost: 127.0.0.1\r\n\r\n", "space after the version");
+		expectRefusedLine("GET ?a=b" + rest, "request target without a path");
+		// Still fine: percent-encoded bytes, and a query, also an empty one
+		// (which used to be a 400).
+		{
+			RawConn conn;
+			check(conn.open(port, 30), "connect for well-formed targets");
+			const char* const targets[] = { "/info", "/inf%6f", "/info?", "/info?a=b&c=%20d", "/info?a=b?c" };
+			for (const char* target : targets) {
+				Response res = conn.request(httpGet(target));
+				check(res.status == 200, std::string("GET ") + target + ": status " + std::to_string(res.status));
+			}
+			Response res = conn.request(httpGet("/in%0d%0afo"));
+			check(res.status == 404, "GET /in%0d%0afo: status " + std::to_string(res.status) + ", want 404");
+			res = conn.request(httpGet("/info"));
+			check(res.status == 200, "GET /info on the same connection: status " + std::to_string(res.status));
+		}
+		expectAlive("request targets");
+	}
+
 	// The Connection header is a list of case-insensitive tokens (RFC 9110
 	// section 7.6.1). Only "close" and "Keep-Alive" written exactly so used
 	// to count.
@@ -441,6 +481,7 @@ int main() {
 	headerLimits();
 	malformedHeaderLines();
 	emptyLinesBeforeRequest();
+	requestTargets();
 	connectionTokens();
 
 	server.stop();

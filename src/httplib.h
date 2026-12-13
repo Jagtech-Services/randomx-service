@@ -2486,21 +2486,33 @@ inline bool is_interrupted(int err) {
 #endif
 }
 
-// The request line, for example "POST /hash HTTP/1.1\r\n".
-inline bool parse_request_line(const char *s, Request &req) {
+// The request line, for example "POST /hash HTTP/1.1\r\n": a method, the
+// request target and the version, with one space between them (RFC 9112
+// section 3). The target holds visible ASCII characters only (0x21 to
+// 0x7e, RFC 3986: anything else is percent-encoded), so the line holds
+// nothing but those and its two spaces. A target used to take anything up
+// to the LF: a request whose lines ended in a bare CR was read as one
+// request with a long target, where a proxy that ends lines at a CR sees
+// several. The query may be empty ("/info?"), which used to be refused.
+inline bool parse_request_line(const char *s, size_t len, Request &req) {
+  if (len < 2 || s[len - 2] != '\r' || s[len - 1] != '\n') { return false; }
+  for (size_t i = 0; i + 2 < len; ++i) {
+    auto c = static_cast<unsigned char>(s[i]);
+    if (c < 0x20 || c > 0x7e) { return false; }
+  }
+
   static std::regex re("(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) "
-                       "(([^?]+)(?:\\?(.+?))?) (HTTP/1\\.[01])\r\n");
+                       "(([^? ]+)(?:\\?([^ ]*))?) (HTTP/1\\.[01])\r\n");
 
   std::cmatch m;
-  if (std::regex_match(s, m, re)) {
+  if (std::regex_match(s, s + len, m, re)) {
     req.version = std::string(m[5]);
     req.method = std::string(m[1]);
     req.target = std::string(m[2]);
     req.path = detail::decode_url(m[3]);
 
     // Parse query text
-    auto len = std::distance(m[4].first, m[4].second);
-    if (len > 0) { detail::parse_query_text(m[4], req.params); }
+    if (m[4].length() > 0) { detail::parse_query_text(m[4], req.params); }
 
     return true;
   }
@@ -2605,8 +2617,7 @@ public:
           // Answered once the headers have been read (and ignored).
           uri_too_long_ = true;
         } else {
-          std::string text(p, len);
-          if (!parse_request_line(text.c_str(), req)) { return fail(400); }
+          if (!parse_request_line(p, len, req)) { return fail(400); }
         }
         state_ = Headers;
         break;

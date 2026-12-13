@@ -334,14 +334,37 @@ namespace randomx {
 		return algorithm;
 	}
 
+	// Text from a request as it goes into the access log, between double
+	// quotes: every byte that could end the quoted field or the line is
+	// written as \xHH (control characters, bytes above 0x7e, the double
+	// quote and the backslash). The path is logged percent-decoded, so a
+	// "%0d%0a" in a request target used to start a log line of the client's
+	// choosing, and a double quote in a Referer to end its field.
+	static std::string logQuoted(const std::string& text) {
+		static const char* digits = "0123456789abcdef";
+		std::string out;
+		out.reserve(text.size());
+		for (unsigned char c : text) {
+			if (c < 0x20 || c > 0x7e || c == '"' || c == '\\') {
+				out += "\\x";
+				out += digits[c >> 4];
+				out += digits[c & 15];
+			}
+			else {
+				out += (char)c;
+			}
+		}
+		return out;
+	}
+
 	void Service::enableLog() {
 		data_->server_.set_logger([](const httplib::Request& req, const httplib::Response& res) {
 			// Responses are written by several I/O threads: build the line
 			// first and write it in one go.
 			std::ostringstream line;
-			line << req.remote_addr << " \"" << req.method << " " << req.path << "\"" << " " << res.status << " " << res.body.size() << " ";
+			line << req.remote_addr << " \"" << req.method << " " << logQuoted(req.path) << "\"" << " " << res.status << " " << res.body.size() << " ";
 			if (req.has_header(HEADER_REFERER)) {
-				line << "\"" << req.get_header_value(HEADER_REFERER) << "\"";
+				line << "\"" << logQuoted(req.get_header_value(HEADER_REFERER)) << "\"";
 			}
 			else {
 				line << "\"-\"";
