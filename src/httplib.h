@@ -3346,16 +3346,33 @@ inline void Server::io_thread() {
         readable_.pop_front();
       }
     }
-    if (ex) {
-      finish(*ex);
-    } else {
-      serve(conn);
+    // Nothing thrown while serving one connection may end the thread (and
+    // with it the process). The connection is closed instead.
+    try {
+      if (ex) {
+        finish(*ex);
+      } else {
+        serve(conn);
+      }
+    } catch (const std::exception &e) {
+      log_error(std::string("closing a connection after an error: ") +
+                e.what());
+    } catch (...) {
+      log_error("closing a connection after an unknown error");
     }
   }
 }
 
 inline void Server::serve(detail::ServerConnection *conn) {
-  auto ex = std::make_shared<detail::ServerExchange>(*this, conn);
+  std::shared_ptr<detail::ServerExchange> ex;
+  try {
+    ex = std::make_shared<detail::ServerExchange>(*this, conn);
+  } catch (...) {
+    close_connection(conn);
+    throw;
+  }
+  // From here on the exchange owns the connection: it closes it if
+  // anything below throws.
   if (!read_request(*ex)) {
     // The peer closed the connection, or no complete request line arrived
     // in time: there is nobody to answer.
@@ -3486,11 +3503,14 @@ inline void Server::finish(detail::ServerExchange &ex) {
                   std::chrono::seconds(CPPHTTPLIB_WRITE_TIMEOUT_SECOND);
   bool close = ex.connection_close || ex.last_connection;
   bool ok;
-  {
+  try {
     detail::ConnectionStream strm(*conn, deadline);
     ok = write_response(strm, close, ex.req, res);
+    ok = detail::flush_output(*conn, deadline) && ok;
+  } catch (...) {
+    close_connection(conn);
+    throw;
   }
-  ok = detail::flush_output(*conn, deadline) && ok;
   conn->requests++;
 
   if (!ok || close) {
