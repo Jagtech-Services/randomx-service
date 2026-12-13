@@ -88,6 +88,7 @@ namespace randomx {
 			slots_(seedSlots, effectiveFlags(flags), flags == AutoFlags, threads),
 			threads_(threads),
 			hashes_(0),
+			abandoned_(0),
 			defaultAlgorithm_(defaultAlgorithm)
 		{
 		}
@@ -106,6 +107,8 @@ namespace randomx {
 		size_t threads_;
 		std::string origin_;
 		std::atomic<uint64_t> hashes_;
+		// Hash requests dropped because their client had gone away.
+		std::atomic<uint64_t> abandoned_;
 		// Variant used when a request carries no RandomX-Algorithm header.
 		int defaultAlgorithm_;
 		// Created by the Service constructor (its workers need the

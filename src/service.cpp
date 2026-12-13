@@ -40,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <array>
 #include <sstream>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 
@@ -386,11 +387,12 @@ namespace randomx {
 	// A /hash or /batch request waiting for its seed's build, for a hash
 	// worker, or running on one. The request and response belong to the
 	// deferred exchange, which stays alive until done() has been called or
-	// dropped.
+	// dropped (dropping it closes the connection unanswered).
 	struct HashJob {
 		const httplib::Request* req = nullptr;
 		httplib::Response* res = nullptr;
 		std::function<void()> done;
+		std::chrono::steady_clock::time_point received = std::chrono::steady_clock::now();
 		int algorithm = 0;
 		bool hasSeed = false;
 		bool isBatch = false;
@@ -398,6 +400,20 @@ namespace randomx {
 		std::vector<char> input;
 		std::vector<std::vector<char>> batch;
 	};
+
+	// A queued request whose client has gone away is not computed: a client
+	// that timed out (go-xmr-lib gives up after 10 s) would otherwise leave
+	// its work in the queue, and every later request would wait behind
+	// hashes nobody reads. Only requests at least this old are dropped, so
+	// a client that closes its sending side right after a request it does
+	// read is still answered when its request is served promptly.
+	static const std::chrono::milliseconds kAbandonAfter(1000);
+	// A /batch checks again after every this many inputs.
+	static const size_t kAbandonCheckInterval = 16;
+
+	static bool abandoned(const HashJob& job) {
+		return std::chrono::steady_clock::now() - job.received >= kAbandonAfter && job.res->client_gone();
+	}
 
 	// Holds a pin on a slot for the duration of one computation.
 	class PinGuard {
@@ -412,9 +428,15 @@ namespace randomx {
 	};
 
 	// Runs on a hash worker: computes a /hash or /batch request and hands
-	// the response back to the server.
+	// the response back to the server, or drops it if its client is gone.
 	void Service::computeHashJob(ServiceWorker& w, HashJob& job) {
 		httplib::Response& out = *job.res;
+		if (abandoned(job)) {
+			// Dropping the deferred response closes the connection.
+			data_->abandoned_.fetch_add(1);
+			job.done = nullptr;
+			return;
+		}
 		SeedSlots::Pin pin;
 		if (!data_->slots_.acquire(job.hasSeed ? &job.seedHex : nullptr, pin)) {
 			out.status = 422;
@@ -437,14 +459,26 @@ namespace randomx {
 		const auto& batch = job.batch;
 		std::vector<RandomxHash> hashes;
 		hashes.resize(batch.size());
+		bool gone = false;
 		{
 			PinGuard guard(data_->slots_, pin);
 			randomx_vm* vm = bindWorkerToSlot(w, job.algorithm, pin.slot, pin.generation);
 			randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
 			for (size_t i = 1; i < batch.size(); ++i) {
+				if (i % kAbandonCheckInterval == 0 && abandoned(job)) {
+					gone = true;
+					break;
+				}
 				randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
 			}
-			randomx_calculate_hash_last(vm, hashes.back().data());
+			if (!gone) {
+				randomx_calculate_hash_last(vm, hashes.back().data());
+			}
+		}
+		if (gone) {
+			data_->abandoned_.fetch_add(1);
+			job.done = nullptr;
+			return;
 		}
 		data_->hashes_.fetch_add(hashes.size());
 		out.status = 200;
@@ -596,6 +630,9 @@ namespace randomx {
 				info << "	\"last_build_ms\": " << snap.lastBuildMs << ",\n";
 				// Hash requests waiting for a hash worker right now.
 				info << "	\"queued_hashes\": " << data_->pool_->queued() << ",\n";
+				// Hash requests dropped unanswered because their client had
+				// gone away before they were computed.
+				info << "	\"abandoned_requests\": " << data_->abandoned_.load() << ",\n";
 				// "hashes" stays last: clients match "hashes": N followed
 				// by a newline.
 				info << "	\"hashes\": " << data_->hashes_.load() << "\n";

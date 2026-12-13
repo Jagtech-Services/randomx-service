@@ -303,6 +303,13 @@ struct Response {
   // Only valid inside a Server handler.
   std::function<void()> defer();
   bool is_deferred() const { return deferred_; }
+  // Whether the client has closed or reset the connection since its request
+  // was read, so it will not read this response. A client that had already
+  // closed its sending side when the request was read (a half-close that
+  // marks the end of its requests) is not counted. Only valid inside a
+  // Server handler, or for a deferred response until it is sent; may be
+  // called from any thread.
+  bool client_gone() const;
 
   Response()
       : status(-1), content_provider_resource_length(0), exchange_(nullptr),
@@ -3019,6 +3026,12 @@ public:
 
 } // namespace detail
 
+inline bool Response::client_gone() const {
+  if (exchange_ == nullptr || exchange_->conn == nullptr) { return false; }
+  auto conn = exchange_->conn;
+  return !conn->end_of_stream && detail::peer_closed(conn->sock);
+}
+
 inline std::function<void()> Response::defer() {
   assert(exchange_ != nullptr);
   deferred_ = true;
@@ -3673,7 +3686,16 @@ inline void Server::serve(detail::ServerConnection *conn) {
         status = parser.status();
         break;
       }
-      if (result == detail::RequestParser::Complete) { break; }
+      if (result == detail::RequestParser::Complete) {
+        // A client that closes its sending side right after its request
+        // still reads the answer; note that now, so it is not taken for
+        // a client that went away later (see Response::client_gone).
+        if (!conn->end_of_stream && !conn->has_buffered_input() &&
+            detail::peer_closed(conn->sock)) {
+          conn->end_of_stream = true;
+        }
+        break;
+      }
       if (conn->end_of_stream) {
         // The client stopped sending in the middle of a request (or
         // before one).
