@@ -32,7 +32,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // nobody would read, and a client timing out under load made the next
 // clients time out too. Clients that are still connected are answered
 // however long they waited, and so is a client that closed its sending
-// side together with its request.
+// side together with its request, or with requests it pipelined.
 
 #include "test_support.h"
 
@@ -173,6 +173,46 @@ namespace {
 		check(counter("abandoned_requests") == before, "no request of a connected client was dropped");
 	}
 
+	// Two pipelined requests and the end of the stream, all in one
+	// segment: both are answered, then the connection is closed. The end
+	// of the stream used to be noted only when nothing else was buffered,
+	// so the first request, once it had waited 1 s, was taken for one whose
+	// client had gone away, and the connection was closed with neither
+	// answered.
+	void pipelinedThenHalfClosed(long long batchMs) {
+		size_t ahead = (size_t)(1500 / std::max(batchMs, 1LL)) + 2;
+		long long before = counter("abandoned_requests");
+		std::vector<std::unique_ptr<RawConn>> waiting;
+		for (size_t i = 0; i < ahead; ++i) {
+			std::unique_ptr<RawConn> conn(new RawConn());
+			check(conn->open(port, 120), "connect for waiting batch " + std::to_string(i));
+			check(conn->send(batchRequest((char)('a' + i % 26))), "send waiting batch " + std::to_string(i));
+			waiting.push_back(std::move(conn));
+		}
+		RawConn conn;
+		check(conn.open(port, 120), "connect for the pipelined, half-closed hashes");
+		std::string requests = hashRequest(kKeyA) + hashRequest(kKeyA);
+#ifdef MSG_MORE
+		check(::send(conn.fd(), requests.data(), requests.size(), MSG_MORE | MSG_NOSIGNAL) == (ssize_t)requests.size(),
+			"send two pipelined hashes");
+#else
+		check(conn.send(requests), "send two pipelined hashes");
+#endif
+		check(::shutdown(conn.fd(), SHUT_WR) == 0, "shut down the sending side");
+		for (size_t i = 0; i < waiting.size(); ++i) {
+			Response res = waiting[i]->read();
+			check(res.status == 200, "waiting batch " + std::to_string(i) + ": status " + std::to_string(res.status));
+		}
+		Response first = conn.read();
+		Response second = conn.read();
+		check(first.status == 200 && first.body == kHashA, "first of two pipelined hashes before a half-close: status " +
+			std::to_string(first.status) + " (-1: closed unanswered)");
+		check(second.status == 200 && second.body == kHashA, "second of two pipelined hashes before a half-close: status " +
+			std::to_string(second.status));
+		check(conn.peerClosed(2000), "the connection is closed after the last answer");
+		check(counter("abandoned_requests") == before, "a request of a pipelining, half-closed client was dropped");
+	}
+
 }
 
 int main() {
@@ -188,6 +228,7 @@ int main() {
 	long long batchMs = batchMillis();
 	abandonedBatches(batchMs);
 	connectedClientsAreAnswered(batchMs);
+	pipelinedThenHalfClosed(batchMs);
 	server.stop();
 	if (failures() != 0) {
 		std::cerr << "FAIL: " << failures() << " check(s) failed" << std::endl;

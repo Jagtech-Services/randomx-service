@@ -3693,9 +3693,10 @@ inline void Server::serve(detail::ServerConnection *conn) {
       if (result == detail::RequestParser::Complete) {
         // A client that closes its sending side right after its request
         // still reads the answer; note that now, so it is not taken for
-        // a client that went away later (see Response::client_gone).
-        if (!conn->end_of_stream && !conn->has_buffered_input() &&
-            detail::peer_closed(conn->sock)) {
+        // a client that went away later (see Response::client_gone). Also
+        // when more requests of it are buffered: it pipelined them before
+        // its end of stream, and reads every answer.
+        if (!conn->end_of_stream && detail::peer_closed(conn->sock)) {
           conn->end_of_stream = true;
         }
         break;

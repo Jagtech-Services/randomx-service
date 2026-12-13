@@ -106,7 +106,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `fd_exhaustion`: running out of file descriptors;
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
 * `slow_clients`: clients that send their requests slowly, never finish them, or do not read their responses do not delay anyone else;
-* `abandoned_requests`: queued hashes of clients that went away are skipped, and clients still connected are answered.
+* `abandoned_requests`: queued hashes of clients that went away are skipped, and clients still connected are answered, also when they closed their sending side together with their last request (pipelined or not).
 
 CI also runs them under ThreadSanitizer and under AddressSanitizer with UndefinedBehaviorSanitizer. To do the same locally, configure a separate build directory, for example:
 
