@@ -121,25 +121,43 @@ namespace {
 		return off;
 	}
 
-	// Waits until the server has closed fd (end of stream or reset), for
-	// at most timeoutMs. Anything the server sent first is discarded.
-	bool closedWithin(int fd, long long timeoutMs) {
-		auto start = std::chrono::steady_clock::now();
-		while (millisSince(start) < timeoutMs) {
-			pollfd p;
-			p.fd = fd;
-			p.events = POLLIN;
-			p.revents = 0;
-			if (poll(&p, 1, 50) <= 0) {
+	// Watches every connection in fds at once until the server has closed
+	// it (end of stream or reset), for at most limitMs after its start, and
+	// returns how long after its start each one was closed, or -1. Anything
+	// the server sent first is discarded.
+	std::vector<long long> closeTimes(const std::vector<int>& fds,
+		const std::vector<std::chrono::steady_clock::time_point>& starts, long long limitMs) {
+		std::vector<long long> closedAt(fds.size(), -1);
+		for (;;) {
+			std::vector<pollfd> watched;
+			std::vector<size_t> index;
+			for (size_t i = 0; i < fds.size(); ++i) {
+				if (closedAt[i] < 0 && millisSince(starts[i]) < limitMs) {
+					pollfd p;
+					p.fd = fds[i];
+					p.events = POLLIN;
+					p.revents = 0;
+					watched.push_back(p);
+					index.push_back(i);
+				}
+			}
+			if (watched.empty()) {
+				return closedAt;
+			}
+			if (poll(watched.data(), watched.size(), 50) <= 0) {
 				continue;
 			}
-			char buf[4096];
-			ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
-			if (n == 0 || (n < 0 && errno == ECONNRESET)) {
-				return true;
+			for (size_t k = 0; k < watched.size(); ++k) {
+				if (watched[k].revents == 0) {
+					continue;
+				}
+				char buf[4096];
+				ssize_t n = ::recv(watched[k].fd, buf, sizeof(buf), MSG_DONTWAIT);
+				if (n == 0 || (n < 0 && errno == ECONNRESET)) {
+					closedAt[index[k]] = millisSince(starts[index[k]]);
+				}
 			}
 		}
-		return false;
 	}
 
 	long long timedInfo(Response& res) {
@@ -224,12 +242,14 @@ namespace {
 		check(batchMs < 4000, "the batch's response did not wait for the slow clients: " + std::to_string(batchMs) + " ms");
 
 		// Each slow request is dropped at its deadline, 5 s after its first
-		// byte: not much earlier, and not much later.
+		// byte: not much earlier, and not much later. All of them are
+		// watched at once, so that each close is timed on its own: one
+		// closed at once used to pass unseen behind the 5 s waited for the
+		// clients checked before it.
+		std::vector<long long> closedAt = closeTimes(slow, slowStart, 9000);
 		for (size_t i = 0; i < slow.size(); ++i) {
-			bool closed = closedWithin(slow[i], 9000 - millisSince(slowStart[i]));
-			long long ms = millisSince(slowStart[i]);
-			check(closed && ms >= 4500 && ms < 9000, "slow client " + std::to_string(i) + " closed by the server after " +
-				std::to_string(ms) + " ms");
+			check(closedAt[i] >= 4500 && closedAt[i] < 9000, "slow client " + std::to_string(i) +
+				" closed by the server after " + std::to_string(closedAt[i]) + " ms (-1: not within 9 s)");
 			::close(slow[i]);
 		}
 	}
