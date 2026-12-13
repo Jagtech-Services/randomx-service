@@ -200,6 +200,23 @@ namespace {
 		Response next = conn.read();
 		check(next.status == -1, "the request in the body is not served: status " + std::to_string(next.status));
 		expectAlive("Transfer-Encoding and Content-Length");
+		// HTTP/1.0 has no transfer codings: a chunked body there is framed
+		// faultily (RFC 9112 section 6.1), even if it is well formed.
+		{
+			const std::string input = kInput;
+			std::string request = "POST /hash HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+				"RandomX-Seed: " + toHex(kKeyA) + "\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk(input) + "0\r\n\r\n" +
+				smuggled;
+			RawConn conn10;
+			check(conn10.open(port, 10), "connect for HTTP/1.0 with Transfer-Encoding");
+			Response first = conn10.request(request);
+			check(first.status == 400, "HTTP/1.0 request with Transfer-Encoding: status " + std::to_string(first.status));
+			Response after = conn10.read();
+			check(after.status == -1, "a request after an HTTP/1.0 chunked body is not served: status " +
+				std::to_string(after.status));
+			check(conn10.peerClosed(2000), "the connection is closed after HTTP/1.0 with Transfer-Encoding");
+		}
+		expectAlive("HTTP/1.0 with Transfer-Encoding");
 	}
 
 	// Empty inputs are valid RandomX inputs. They used to reach memcpy with

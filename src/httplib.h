@@ -2498,7 +2498,8 @@ inline bool parse_request_line(const char *s, Request &req) {
 //    (it used to be read and discarded first, however long it was).
 //  - new: both Transfer-Encoding and Content-Length is a 400 (RFC 9112
 //    section 6.1: the framing is ambiguous, a request smuggled in the body
-//    must not be served)
+//    must not be served), and so is Transfer-Encoding in an HTTP/1.0
+//    request
 //  - new: the framing headers are checked for every method, and a GET,
 //    HEAD, OPTIONS or DELETE with a body (Transfer-Encoding, or a
 //    Content-Length other than 0) is a 400. Their bodies used to be left
@@ -2698,8 +2699,9 @@ private:
     bool length = has_header(req.headers, "Content-Length");
     // The only transfer coding this server reads is chunked; a body in any
     // other coding cannot be delimited, and with Content-Length as well the
-    // framing is ambiguous.
-    if (chunked && (length ||
+    // framing is ambiguous. HTTP/1.0 has no transfer codings: such a request
+    // is framed faultily (RFC 9112 section 6.1), whatever it sends.
+    if (chunked && (length || req.version == "HTTP/1.0" ||
                     req.get_header_value_count("Transfer-Encoding") != 1 ||
                     !is_chunked_transfer_encoding(req.headers))) {
       return fail(400);
