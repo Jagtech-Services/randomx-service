@@ -330,7 +330,9 @@ public:
 
 class SocketStream : public Stream {
 public:
-  SocketStream(socket_t sock);
+  SocketStream(socket_t sock,
+               time_t read_timeout_sec = CPPHTTPLIB_READ_TIMEOUT_SECOND,
+               time_t read_timeout_usec = CPPHTTPLIB_READ_TIMEOUT_USECOND);
   virtual ~SocketStream();
 
   virtual int read(char *ptr, size_t size);
@@ -341,6 +343,8 @@ public:
 
 private:
   socket_t sock_;
+  time_t read_timeout_sec_;
+  time_t read_timeout_usec_;
 };
 
 class BufferStream : public Stream {
@@ -1037,7 +1041,9 @@ inline bool wait_until_socket_is_ready(socket_t sock, time_t sec, time_t usec) {
 
 template <typename T>
 inline bool process_and_close_socket(bool is_client_request, socket_t sock,
-                                     size_t keep_alive_max_count, T callback) {
+                                     size_t keep_alive_max_count, T callback,
+                                     time_t read_timeout_sec =
+                                         CPPHTTPLIB_READ_TIMEOUT_SECOND) {
   assert(keep_alive_max_count > 0);
 
   bool ret = false;
@@ -1048,7 +1054,7 @@ inline bool process_and_close_socket(bool is_client_request, socket_t sock,
            (is_client_request ||
             detail::select_read(sock, CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND,
                                 CPPHTTPLIB_KEEPALIVE_TIMEOUT_USECOND) > 0)) {
-      SocketStream strm(sock);
+      SocketStream strm(sock, read_timeout_sec, 0);
       auto last_connection = count == 1;
       auto connection_close = false;
 
@@ -1058,7 +1064,7 @@ inline bool process_and_close_socket(bool is_client_request, socket_t sock,
       count--;
     }
   } else {
-    SocketStream strm(sock);
+    SocketStream strm(sock, read_timeout_sec, 0);
     auto dummy_connection_close = false;
     ret = callback(strm, true, dummy_connection_close);
   }
@@ -2119,13 +2125,15 @@ inline int Stream::write_format(const char *fmt, const Args &... args) {
 }
 
 // Socket stream implementation
-inline SocketStream::SocketStream(socket_t sock) : sock_(sock) {}
+inline SocketStream::SocketStream(socket_t sock, time_t read_timeout_sec,
+                                  time_t read_timeout_usec)
+    : sock_(sock), read_timeout_sec_(read_timeout_sec),
+      read_timeout_usec_(read_timeout_usec) {}
 
 inline SocketStream::~SocketStream() {}
 
 inline int SocketStream::read(char *ptr, size_t size) {
-  if (detail::select_read(sock_, CPPHTTPLIB_READ_TIMEOUT_SECOND,
-                          CPPHTTPLIB_READ_TIMEOUT_USECOND) > 0) {
+  if (detail::select_read(sock_, read_timeout_sec_, read_timeout_usec_) > 0) {
     return recv(sock_, ptr, static_cast<int>(size), 0);
   }
   return -1;
@@ -3329,9 +3337,11 @@ inline socket_t Client::create_client_socket() const {
 
         auto ret = connect(sock, ai.ai_addr, static_cast<int>(ai.ai_addrlen));
         if (ret < 0) {
+          // create_socket closes the socket when this returns false;
+          // closing it here as well closed whatever descriptor reused
+          // the number in between (in a test, the server's listener).
           if (detail::is_connection_error() ||
               !detail::wait_until_socket_is_ready(sock, timeout_sec_, 0)) {
-            detail::close_socket(sock);
             return false;
           }
         }
@@ -3569,7 +3579,11 @@ inline bool Client::process_and_close_socket(
                        bool &connection_close)>
         callback) {
   request_count = std::min(request_count, keep_alive_max_count_);
-  return detail::process_and_close_socket(true, sock, request_count, callback);
+  // The client's timeout also bounds each wait for response data, so a
+  // caller can wait longer than CPPHTTPLIB_READ_TIMEOUT_SECOND for a slow
+  // response (for example POST /seed while a dataset is built).
+  return detail::process_and_close_socket(true, sock, request_count, callback,
+                                          timeout_sec_);
 }
 
 inline bool Client::is_ssl() const { return false; }
