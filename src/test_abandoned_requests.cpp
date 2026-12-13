@@ -80,6 +80,18 @@ namespace {
 		return atoll(res.body.c_str() + p + name.size() + 4);
 	}
 
+	// Waits until all of `count` requests sent before are with the hash
+	// worker: one being computed, the others queued. The I/O threads read
+	// requests in parallel, so a request sent after them could otherwise
+	// get ahead of them in the queue and be computed at once.
+	void waitQueued(size_t count) {
+		auto start = std::chrono::steady_clock::now();
+		while (counter("queued_hashes") < (long long)count - 1 && millisSince(start) < 5000) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		check(counter("queued_hashes") >= (long long)count - 1, "the batches sent first are queued");
+	}
+
 	// The time one batch takes on the single hash worker.
 	long long batchMillis() {
 		RawConn conn;
@@ -158,6 +170,7 @@ namespace {
 			check(conn->send(batchRequest((char)('a' + i % 26))), "send waiting batch " + std::to_string(i));
 			waiting.push_back(std::move(conn));
 		}
+		waitQueued(ahead);
 		auto start = std::chrono::steady_clock::now();
 		RawConn halfClosed;
 		check(halfClosed.open(port, 120), "connect for the half-closed hash");
@@ -204,6 +217,7 @@ namespace {
 			check(conn->send(batchRequest((char)('a' + i % 26))), "send waiting batch " + std::to_string(i));
 			waiting.push_back(std::move(conn));
 		}
+		waitQueued(ahead);
 		RawConn conn;
 		check(conn.open(port, 120), "connect for the pipelined, half-closed hashes");
 		std::string requests = hashRequest(kKeyA) + hashRequest(kKeyA);
