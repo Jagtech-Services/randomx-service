@@ -7,15 +7,15 @@ This is a fork of [tevador/randomx-service](https://github.com/tevador/randomx-s
 * **RandomX v2.** Both `rx/0` (RandomX v1) and `rx/2` (RandomX v2) are served by the same instance. A request picks the variant with the `RandomX-Algorithm` header; `-algo` sets the one used when the header is absent.
 * **Several seeds at once.** The service keeps up to `-seeds` seeds initialized (3 by default) and a request picks one with the `RandomX-Seed` header, so verifying against the previous and the current seed no longer reinitializes the dataset each time. Each seed slot has its own cache and, in the default full-memory mode, its own 2080 MiB dataset: plan for about 2.3 GiB of memory per slot.
 * **Reseeding one slot at a time, without stopping the others.** A new seed is built into one slot while hashes with the seeds in the other slots keep being served.
-* **Connections are not tied to threads.** Any number of keep-alive connections can be open; `-threads` only sets how many hashes are computed at once.
+* **Connections are not tied to threads.** Any number of keep-alive connections can be open, and clients that send slowly or do not read their responses hold no thread; `-threads` only sets how many hashes are computed at once.
 
 ## How it works
 
 ### Connections and threads
 
-* One thread waits for network events (epoll on Linux, poll elsewhere) and accepts connections. An idle keep-alive connection costs no thread: it waits there until its next request arrives, for up to 5 seconds, and is closed after 5000 requests.
-* Four I/O threads read requests and write responses. `GET /info`, every error answer and `POST /seed` for a seed that is already held are answered right there.
-* `-threads` hash workers, each with its own RandomX virtual machines, compute `/hash` and `/batch` requests first come, first served. A worker is busy only while it computes; it never waits for a client.
+* One thread waits for network events (epoll on Linux, poll elsewhere) and accepts connections. An idle keep-alive connection costs no thread: it waits there until its next request arrives, for up to 5 seconds, and is closed after 5000 requests. So does a connection whose request is still arriving, or whose response the client is not reading yet: a request must arrive in full within 5 seconds of its first byte, and a response must be taken within 5 seconds, or the connection is closed.
+* Four I/O threads read requests from what has arrived and write responses as far as the socket takes them; they never wait for a client. `GET /info`, every error answer and `POST /seed` for a seed that is already held are answered right there.
+* `-threads` hash workers, each with its own RandomX virtual machines, compute `/hash` and `/batch` requests first come, first served. A worker is busy only while it computes; it never waits for a client. A request that has waited at least a second and whose client has closed its connection (it timed out) is skipped instead of computed; `abandoned_requests` in `GET /info` counts these.
 * One builder thread builds seed slots, one at a time.
 
 So `-threads` does not have to match the number of clients or connections: set it to the number of CPU threads you want to spend on hashing (by default all of them). When more hashes are requested than workers are free, they wait in a queue in arrival order; `queued_hashes` in `GET /info` shows how many are waiting. In light mode a hash takes tens of milliseconds, in full-memory mode a few milliseconds.
@@ -25,7 +25,7 @@ So `-threads` does not have to match the number of clients or connections: set i
 Each slot is `empty`, `building` or `ready`, and holds one seed. `POST /seed` with a seed that is held returns at once. Otherwise the builder takes an empty slot, or the least recently used one, waits only for the hashes that are being computed with that slot at that moment, and rebuilds it. While it builds:
 
 * hashes with the seeds in the other slots are served as usual;
-* a hash with the seed being built, or with the seed the slot held before, is answered `422` at once (no request waits for a build);
+* a hash with the seed being built (or waiting to be built) waits for that build, holding no thread, and is computed once the seed is ready; a hash with the seed the slot held before is answered `422` at once;
 * another `POST /seed` with the same seed waits for that build instead of starting a second one; a `POST /seed` with yet another seed is built after it.
 
 A full-memory build takes about 15 to 30 seconds on a 4-core machine, depending on `-threads` (see `last_build_ms` in `GET /info`); a light-mode build takes about a second.
@@ -34,11 +34,11 @@ With `-seeds 2` or more, a pool can send the next seed with `POST /seed` before 
 
 ### Memory
 
-Each slot holds a 256 MiB cache and, in full-memory mode, a 2080 MiB dataset: plan for about 2.3 GiB per slot plus a few MiB per hash worker. If a slot's dataset cannot be allocated, the service falls back to light mode for all slots, releases the datasets it already allocated, and says so on standard error (`WARNING: full-memory mode is not available ...`), in its startup output (`Mode: LIGHT ...`) and in `GET /info` (`"mode": "light"`). Light mode works but every hash is several times slower.
+Each slot holds a 256 MiB cache and, in full-memory mode, a 2080 MiB dataset: plan for about 2.3 GiB per slot plus a few MiB per hash worker. With the automatic flags (the default), if a slot's dataset cannot be allocated, the service falls back to light mode for all slots, releases the datasets it already allocated, and says so on standard error (`WARNING: full-memory mode is not available ...`), in its startup output (`Mode: LIGHT ...`) and in `GET /info` (`"mode": "light"`). Light mode works but every hash is several times slower. Flags given with `-flags` are used as given for every slot: if a slot's cache or dataset cannot be allocated with them, the service does not start and says which slot failed.
 
 ### Limits
 
-* A request body may hold at most 20000 bytes, however it is sent (`413` otherwise); a request line or header line at most 8 KiB, and a request at most 100 header fields.
+* A request body may hold at most 20000 bytes (`413` otherwise) and must be sent with `Content-Length` or chunked (`411` otherwise); a request line at most 256 bytes (`414` otherwise), a header line at most 8 KiB, and a request at most 100 header fields. See [doc/API.md](doc/API.md) for the details.
 * Every connection uses a file descriptor. When the service runs out of them it stops accepting for 100 ms at a time, logs it once, and keeps serving the connections it has. Raise the open file limit (for example `LimitNOFILE=65536` in a systemd unit) to at least the number of connections you expect plus a few dozen.
 
 ## Use cases
@@ -81,7 +81,7 @@ Supported options:
   -help              Display this message
 ```
 
-`-threads` is the number of hash workers (hashes computed at once) and of threads that initialize a dataset; it does not limit the number of connections. `-flags` takes the sum of the `randomx_flags` values from [randomx.h](RandomX/src/randomx.h) that describe memory and CPU features. `RANDOMX_FLAG_V2` (128) is ignored there: the variant is chosen per request.
+`-threads` is the number of hash workers (hashes computed at once) and of threads that initialize a dataset; it does not limit the number of connections. `-flags` takes the sum of the `randomx_flags` values from [randomx.h](RandomX/src/randomx.h) that describe memory and CPU features; they are used as given, without the fallbacks of the automatic flags (see Memory above). `RANDOMX_FLAG_V2` (128) is ignored there: the variant is chosen per request.
 
 ## Testing
 
@@ -96,10 +96,12 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `reseed_deadlock_regression`: concurrent `/seed` requests for different new seeds;
 * `reseed_keepalive`: a client hashing over one keep-alive connection is served without interruption while another seed is built;
 * `many_connections`: 1024 concurrent keep-alive connections with 2 hash workers;
-* `slot_builds`: what is served while a slot builds, joined `/seed` requests, and least-recently-used eviction;
-* `http_hardening`: malformed and oversized requests (chunk sizes, `Content-Length`, long headers, bodies over 20000 bytes);
+* `slot_builds`: what is served while a slot builds, hashes and `/seed` requests waiting for a build, a failed build, and least-recently-used eviction;
+* `http_hardening`: malformed, ambiguous and oversized requests (chunk sizes, `Content-Length`, `Transfer-Encoding`, long request lines and headers, bodies over 20000 bytes, empty inputs);
 * `fd_exhaustion`: running out of file descriptors;
-* `light_fallback`: the fallback from full-memory to light mode.
+* `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
+* `slow_clients`: clients that send their requests slowly, never finish them, or do not read their responses do not delay anyone else;
+* `abandoned_requests`: queued hashes of clients that went away are skipped, and clients still connected are answered.
 
 CI also runs them under ThreadSanitizer and under AddressSanitizer with UndefinedBehaviorSanitizer. To do the same locally, configure a separate build directory, for example:
 

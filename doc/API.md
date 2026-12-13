@@ -2,15 +2,20 @@
 
 ### Connections
 
-The service speaks HTTP/1.1 with keep-alive. A connection stays open for up to 5 seconds without a request and for up to 5000 requests; send `Connection: close` to close it after a response. Any number of connections may be open at once: they do not hold hashing threads while idle. Hash requests are computed by `threads` workers in the order they arrive.
+The service speaks HTTP/1.1 with keep-alive. A connection stays open for up to 5 seconds without a request and for up to 5000 requests; send `Connection: close` to close it after a response. Any number of connections may be open at once: they hold no thread while idle, while a request is still arriving or while a response waits for the client to read it. Hash requests are computed by `threads` workers in the order they arrive.
+
+Deadlines:
+* a request must arrive in full within 5 seconds of its first byte, and the client must read each response in full within 5 seconds of when it is ready; otherwise the service closes the connection (without an answer, or with the rest of the response unsent)
+* a `/hash` or `/batch` request that has waited at least 1 second and whose client has closed or reset its connection by the time a hash worker gets to it is not computed (the connection is closed; see `abandoned_requests` in `GET /info`). A client that keeps its connection open is answered however long its request waits, and so is a client that closed only its sending side right after its request
 
 Limits that apply to every request:
-* the request body may hold at most 20000 bytes, whether it is sent with `Content-Length`, chunked (`Transfer-Encoding: chunked`) or until the client closes its side; otherwise `413 Payload Too Large`
-* the request URI may hold at most 256 bytes and the request line at most 8 KiB; otherwise `414 URI Too Long`
+* the request line (method, URI, version and the CRLF that ends it) may hold at most 256 bytes; otherwise `414 URI Too Long`
 * a header line may hold at most 8 KiB and a request at most 100 header fields; otherwise `400 Bad Request`
-* a malformed `Content-Length` or chunk size, or a `Transfer-Encoding` other than `chunked`, is a `400 Bad Request`
+* a request with a body (`POST`) must announce its length with `Content-Length` or send it chunked (`Transfer-Encoding: chunked`); otherwise `411 Length Required`
+* the request body may hold at most 20000 bytes either way; otherwise `413 Payload Too Large`
+* a malformed `Content-Length` or chunk size, a `Transfer-Encoding` other than `chunked`, or a request with both `Transfer-Encoding` and `Content-Length`, is a `400 Bad Request`
 
-After a `400`, `413` or `414` caused by these limits the service closes the connection.
+After a `400`, `411`, `413` or `414` caused by these limits the service closes the connection.
 
 ### GET /info
 
@@ -26,10 +31,11 @@ Returns information about the service instance, in JSON format. It answers at on
 * `seed`: the most recently activated RandomX seed (in hex format), or `null` if there is none or its slot is being rebuilt
 * `seeds`: every seed that can be hashed with right now, most recently used first
 * `seed_slots`: the number of seeds the service can hold at once (`-seeds`)
-* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot; hashes with it, and with the seed the slot held before, get `422`) or `empty` (`seed` is `null`)
+* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot; hashes with it wait for the build, hashes with the seed the slot held before get `422`) or `empty` (`seed` is `null`)
 * `builds`: the number of slot builds completed since the service started
 * `last_build_ms`: how long the last slot build took, in milliseconds
 * `queued_hashes`: the number of `/hash` and `/batch` requests waiting for a hash worker
+* `abandoned_requests`: the number of `/hash` and `/batch` requests not computed because their client had gone away (see Deadlines above)
 * `hashes`: the total number of hashes the service has calculated; always the last field
 
 #### Example
@@ -58,6 +64,7 @@ curl http://localhost:39093/info
 	"builds": 1,
 	"last_build_ms": 15873,
 	"queued_hashes": 0,
+	"abandoned_requests": 0,
 	"hashes": 1
 }
 ```
@@ -70,7 +77,7 @@ The service holds up to `-seeds` seeds at once (3 by default), each in its own s
 
 Slots are built one at a time, and a build never pauses the other slots:
 * before it overwrites a slot, the service waits only for the hashes that are being computed with that slot at that moment;
-* while it builds, hashes with the seeds in the other slots are served as usual, and hashes with the seed being built (or with the one the slot held before) are answered `422` at once;
+* while it builds, hashes with the seeds in the other slots are served as usual; hashes with the seed being built, or with a seed waiting to be built, wait for that build without holding a thread and are computed when it is done (`422` if it fails); hashes with the seed the slot held before are answered `422` at once;
 * a `POST /seed` for a seed that is already being built, or waiting to be built, waits for that build and does not start another one; a `POST /seed` for a different new seed is built after the builds before it.
 
 Every hash is still calculated with a well-defined seed: a slot is never rebuilt while a hash uses it.
@@ -143,7 +150,7 @@ Calculates a RandomX hash value of the provided input. The input is extracted fr
 * the request body is malformed, or the `RandomX-Algorithm` header names an unsupported variant
 
 ##### 403 Forbidden
-* the RandomX cache and dataset have not been initialized (the `/seed` method must be called first)
+* no seed has been set yet and none is being built (the `/seed` method must be called first)
 
 ##### 413 Payload Too Large
 * the POST body is larger than 20000 bytes
@@ -152,7 +159,8 @@ Calculates a RandomX hash value of the provided input. The input is extracted fr
 * the `Content-Type` header is missing or has an unsupported value
 
 ##### 422 Unprocessable Entity
-* the service does not currently hold the seed named by the `RandomX-Seed` header (or, without the header, the most recently activated seed's slot is being rebuilt); this includes a seed that is being built right now. Send it with `POST /seed`, which returns once the seed is built, and retry
+* the service does not hold the seed named by the `RandomX-Seed` header and is not building it or about to (send it with `POST /seed`, which returns once the seed is built, and retry)
+* a request whose seed is being built or waiting to be built (or, without the header, sent while the most recently activated seed's slot is being rebuilt) is not a `422`: it waits for that build and is then computed. It is a `422` only if that build fails, or if the seed's slot is taken by yet another seed before the request is computed
 
 #### Example
 
@@ -208,7 +216,7 @@ Calculates up to 256 RandomX hashes at once. The list of input values is provide
 * the request body is empty or malformed, or the `RandomX-Algorithm` header names an unsupported variant
 
 ##### 403 Forbidden
-* the RandomX cache and dataset have not been initialized (the `/seed` method must be called first)
+* no seed has been set yet and none is being built (the `/seed` method must be called first)
 
 ##### 413 Payload Too Large
 * the POST body is larger than 20000 bytes or the batch contains more than 256 inputs
@@ -217,7 +225,8 @@ Calculates up to 256 RandomX hashes at once. The list of input values is provide
 * the `Content-Type` header is missing or has an unsupported value
 
 ##### 422 Unprocessable Entity
-* the service does not currently hold the seed named by the `RandomX-Seed` header (or, without the header, the most recently activated seed's slot is being rebuilt); this includes a seed that is being built right now. Send it with `POST /seed`, which returns once the seed is built, and retry
+* the service does not hold the seed named by the `RandomX-Seed` header and is not building it or about to (send it with `POST /seed`, which returns once the seed is built, and retry)
+* a request whose seed is being built or waiting to be built (or, without the header, sent while the most recently activated seed's slot is being rebuilt) is not a `422`: it waits for that build and is then computed. It is a `422` only if that build fails, or if the seed's slot is taken by yet another seed before the request is computed
 
 #### Example
 
