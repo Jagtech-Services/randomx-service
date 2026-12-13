@@ -452,6 +452,29 @@ namespace {
 #endif
 	}
 
+	// The other side of that: a client that has read its answers and then
+	// sends nothing is not reset. Its connection is closed in the ordinary
+	// way after 5 s without a request, so it sees the end of the stream.
+	void idleClose() {
+		RawConn conn;
+		check(conn.open(port, 30), "connect the idle client");
+		Response res = conn.request(httpGet("/info"));
+		auto start = std::chrono::steady_clock::now();
+		check(res.status == 200, "GET /info from the idle client: status " + std::to_string(res.status));
+		pollfd p;
+		p.fd = conn.fd();
+		p.events = POLLIN;
+		p.revents = 0;
+		int ready = poll(&p, 1, 9000);
+		long long ms = millisSince(start);
+		char c;
+		ssize_t n = ready > 0 ? ::recv(conn.fd(), &c, 1, MSG_DONTWAIT) : -2;
+		std::cout << "idle client: " << (n == 0 ? "end of stream" : n == -2 ? "nothing" : n < 0 ? strerror(errno) : "data")
+			<< " after " << ms << " ms" << std::endl;
+		check(n == 0, "the idle client's connection should end with an end of stream, not a reset or data");
+		check(ms >= 4500 && ms < 9000, "the idle client's connection was closed after " + std::to_string(ms) + " ms, want about 5000");
+	}
+
 }
 
 int main() {
@@ -468,6 +491,7 @@ int main() {
 	slowRequests();
 	stalledReaders();
 	unreadResponses();
+	idleClose();
 
 	Response info;
 	check(timedInfo(info) < kFreshLimitMs && info.status == 200, "GET /info at the end");
