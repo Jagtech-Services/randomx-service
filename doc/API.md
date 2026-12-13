@@ -1,16 +1,36 @@
 ## RandomX Service API
 
+### Connections
+
+The service speaks HTTP/1.1 with keep-alive. A connection stays open for up to 5 seconds without a request and for up to 5000 requests; send `Connection: close` to close it after a response. Any number of connections may be open at once: they do not hold hashing threads while idle. Hash requests are computed by `threads` workers in the order they arrive.
+
+Limits that apply to every request:
+* the request body may hold at most 20000 bytes, whether it is sent with `Content-Length`, chunked (`Transfer-Encoding: chunked`) or until the client closes its side; otherwise `413 Payload Too Large`
+* the request URI may hold at most 256 bytes and the request line at most 8 KiB; otherwise `414 URI Too Long`
+* a header line may hold at most 8 KiB and a request at most 100 header fields; otherwise `400 Bad Request`
+* a malformed `Content-Length` or chunk size, or a `Transfer-Encoding` other than `chunked`, is a `400 Bad Request`
+
+After a `400`, `413` or `414` caused by these limits the service closes the connection.
+
 ### GET /info
 
-Returns information about the service instance, in JSON format:
-* service version
+Returns information about the service instance, in JSON format. It answers at once, also while a seed slot is being built.
+* `randomx_service`: service version
+* `build`: `git describe` of the service source the binary was built from
+* `randomx`: `git describe` of the RandomX library it was built with
 * `algorithm`: the RandomX variant used for requests that don't name one with the `RandomX-Algorithm` header (`rx/0` unless the service was started with `-algo rx/2`)
 * `algorithms`: every variant a request may select (`rx/0` is RandomX v1, `rx/2` is RandomX v2)
-* `threads`: the maximum number of parallel requests the service can support
-* `seed`: the most recently activated RandomX seed (in hex format), or `null` if there is none
-* `seeds`: every seed currently held in a seed slot, most recently used first
+* `threads`: the number of hash workers, i.e. the number of hashes the service computes at once; it does not limit the number of connections or of requests in flight
+* `mode`: `full-memory` (a dataset per seed slot) or `light` (cache only, every hash is several times slower; see the README for when the service falls back to it)
+* `flags`: the RandomX flags in effect (the sum of `randomx_flags` values, without `RANDOMX_FLAG_V2`)
+* `seed`: the most recently activated RandomX seed (in hex format), or `null` if there is none or its slot is being rebuilt
+* `seeds`: every seed that can be hashed with right now, most recently used first
 * `seed_slots`: the number of seeds the service can hold at once (`-seeds`)
-* `hashes`: the total number of hashes the service has calculated
+* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot; hashes with it, and with the seed the slot held before, get `422`) or `empty` (`seed` is `null`)
+* `builds`: the number of slot builds completed since the service started
+* `last_build_ms`: how long the last slot build took, in milliseconds
+* `queued_hashes`: the number of `/hash` and `/batch` requests waiting for a hash worker
+* `hashes`: the total number of hashes the service has calculated; always the last field
 
 #### Example
 
@@ -19,13 +39,25 @@ curl http://localhost:39093/info
 ```
 ```json
 {
-	"randomx_service": "v1.1.0",
+	"randomx_service": "v1.2.0",
+	"build": "v1.2.0",
+	"randomx": "v2.0.1-24-g9d3e606",
 	"algorithm": "rx/0",
 	"algorithms": ["rx/0", "rx/2"],
 	"threads": 2,
+	"mode": "full-memory",
+	"flags": 110,
 	"seed": "74657374206b657920303030",
 	"seeds": ["74657374206b657920303030"],
 	"seed_slots": 3,
+	"slots": [
+		{"slot": 0, "state": "ready", "seed": "74657374206b657920303030"},
+		{"slot": 1, "state": "building", "seed": "74657374206b657920303031"},
+		{"slot": 2, "state": "empty", "seed": null}
+	],
+	"builds": 1,
+	"last_build_ms": 15873,
+	"queued_hashes": 0,
 	"hashes": 1
 }
 ```
@@ -34,9 +66,14 @@ curl http://localhost:39093/info
 
 Makes the provided seed value available for hashing. The seed is extracted from the request body based on the `Content-Type` header.
 
-The service holds up to `-seeds` seeds at once (3 by default), each in its own slot with its own cache and dataset. If the seed is already held, the request only marks it as the most recently used one and returns immediately. Otherwise the cache and dataset of an empty slot, or of the least recently used one, are initialized with the new seed; the seed that slot held before is no longer available.
+The service holds up to `-seeds` seeds at once (3 by default), each in its own slot with its own cache and dataset. If the seed is already held, the request only marks it as the most recently used one and returns immediately. Otherwise the request is answered once the seed has been built into a slot: an empty slot, or else the least recently used one. The seed that slot held before is no longer available from the moment the build starts.
 
-Initializing a slot is exclusive - it will block until all preceding requests have completed and all subsequent requests to the service will be paused until the reseeding process is complete. This ensures that all hashes are always calculated with a well-defined seed value.
+Slots are built one at a time, and a build never pauses the other slots:
+* before it overwrites a slot, the service waits only for the hashes that are being computed with that slot at that moment;
+* while it builds, hashes with the seeds in the other slots are served as usual, and hashes with the seed being built (or with the one the slot held before) are answered `422` at once;
+* a `POST /seed` for a seed that is already being built, or waiting to be built, waits for that build and does not start another one; a `POST /seed` for a different new seed is built after the builds before it.
+
+Every hash is still calculated with a well-defined seed: a slot is never rebuilt while a hash uses it.
 
 A seed serves both RandomX variants: the cache and dataset do not depend on the algorithm.
 
@@ -50,7 +87,7 @@ A seed serves both RandomX variants: the cache and dataset do not depend on the 
 
 #### Responses
 ##### 204 No Content
-* the request was successful; the seed is held in a slot, and hashes requested without a `RandomX-Seed` header will be calculated with it
+* the request was successful; the seed is held in a slot, and hashes requested without a `RandomX-Seed` header will be calculated with it (until another seed is sent or built)
 
 ##### 400 Bad Request
 * the request body is malformed
@@ -60,6 +97,9 @@ A seed serves both RandomX variants: the cache and dataset do not depend on the 
 
 ##### 415 Unsupported Media Type
 * the `Content-Type` header is missing or has an unsupported value
+
+##### 500 Internal Server Error
+* the seed could not be built (the slot is left empty), or the service is shutting down
 
 #### Example
 
@@ -87,7 +127,7 @@ Calculates a RandomX hash value of the provided input. The input is extracted fr
 * selects the seed this hash is calculated with; it must be one of the seeds currently held by the service (see `seeds` in `GET /info`)
 * the seed value must be in base16 (hex) format
 * this header is optional; without it, the most recently activated seed is used
-* it is recommended to provide this header to avoid invalid hashes caused by reseeding
+* it is recommended to provide this header to avoid hashes with an unintended seed after another seed was activated
 
 ##### `RandomX-Algorithm: rx/0` or `RandomX-Algorithm: rx/2`
 * selects the RandomX variant: `rx/0` is RandomX v1, `rx/2` is RandomX v2
@@ -112,7 +152,7 @@ Calculates a RandomX hash value of the provided input. The input is extracted fr
 * the `Content-Type` header is missing or has an unsupported value
 
 ##### 422 Unprocessable Entity
-* the `RandomX-Seed` header was provided and the service does not currently hold that seed; send it with `POST /seed` and retry
+* the service does not currently hold the seed named by the `RandomX-Seed` header (or, without the header, the most recently activated seed's slot is being rebuilt); this includes a seed that is being built right now. Send it with `POST /seed`, which returns once the seed is built, and retry
 
 #### Example
 
@@ -151,7 +191,7 @@ Calculates up to 256 RandomX hashes at once. The list of input values is provide
 * selects the seed this batch of hashes is calculated with; it must be one of the seeds currently held by the service (see `seeds` in `GET /info`)
 * the seed value must be in base16 (hex) format
 * this header is optional; without it, the most recently activated seed is used
-* it is recommended to provide this header to avoid invalid hashes caused by reseeding
+* it is recommended to provide this header to avoid hashes with an unintended seed after another seed was activated
 
 ##### `RandomX-Algorithm: rx/0` or `RandomX-Algorithm: rx/2`
 * selects the RandomX variant: `rx/0` is RandomX v1, `rx/2` is RandomX v2
@@ -177,7 +217,7 @@ Calculates up to 256 RandomX hashes at once. The list of input values is provide
 * the `Content-Type` header is missing or has an unsupported value
 
 ##### 422 Unprocessable Entity
-* the `RandomX-Seed` header was provided and the service does not currently hold that seed; send it with `POST /seed` and retry
+* the service does not currently hold the seed named by the `RandomX-Seed` header (or, without the header, the most recently activated seed's slot is being rebuilt); this includes a seed that is being built right now. Send it with `POST /seed`, which returns once the seed is built, and retry
 
 #### Example
 
