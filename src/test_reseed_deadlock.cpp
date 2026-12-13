@@ -68,12 +68,16 @@ namespace {
 	// PASS/FAIL and exited by this point, something is wedged in a way
 	// the per-request client timeouts didn't catch either -- treat that
 	// as a failure too rather than hanging the build/CI forever.
-	constexpr int kHardWatchdogSeconds = 30;
+	constexpr int kHardWatchdogSeconds = 60;
 
-	// Per-HTTP-call socket timeout. Comfortably longer than any legitimate
-	// cache-only (non-full-mem) reseed should ever take, but far shorter
-	// than "hang forever".
-	constexpr int kClientTimeoutSeconds = 8;
+	// Per-HTTP-call socket timeout. Slots are built one at a time, so the
+	// last of the kWorkerThreads concurrent /seed calls is answered only
+	// after kWorkerThreads cache builds, one after another. Under
+	// ThreadSanitizer one build takes about 3 s on a 4-vCPU machine, which
+	// made an 8 s timeout fail about 40% of the time. This is comfortably
+	// longer than kWorkerThreads such builds, but far shorter than "hang
+	// forever".
+	constexpr int kClientTimeoutSeconds = 30;
 
 	constexpr int kWorkerThreads = 3;
 	constexpr int kSeedSlots = 2;
