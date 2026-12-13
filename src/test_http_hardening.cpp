@@ -122,6 +122,54 @@ namespace {
 		check(res.status == 200 && res.body == kHashA, "Content-Length body: status " + std::to_string(res.status));
 	}
 
+	// Sends a body without Content-Length and closes the sending side, so
+	// the server sees where it ends.
+	Response postWithoutLength(const std::string& body) {
+		RawConn conn;
+		if (!conn.open(port, 30)) {
+			return Response();
+		}
+		std::string request = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nConnection: close\r\n\r\n" + body;
+		if (!conn.send(request)) {
+			return Response();
+		}
+		shutdown(conn.fd(), SHUT_WR);
+		return conn.read();
+	}
+
+	void bodyLimits() {
+		// 20000 bytes in total is the limit, however the body is sent.
+		{
+			std::string body;
+			for (int i = 0; i < 64; ++i) {
+				body += chunk(std::string(1024, 'x'));
+			}
+			expectStatus(chunkedHead() + body + "0\r\n\r\n", 413, "chunked body of 64 KiB in 1 KiB chunks");
+		}
+		expectStatus(chunkedHead() + chunk(std::string(30000, 'x')) + "0\r\n\r\n", 413, "one chunk of 30000 bytes");
+		// A chunk that declares 4 GiB is refused once the limit is
+		// reached, not read to its end.
+		expectStatus(chunkedHead() + "ffffffff\r\n" + std::string(30000, 'x'), 413, "chunk declaring 4 GiB");
+		{
+			std::string body;
+			for (int i = 0; i < 20; ++i) {
+				body += chunk(std::string(1000, 'x'));
+			}
+			Response res = oneShot(port, chunkedHead() + body + "0\r\n\r\n", 30);
+			check(res.status == 200 && res.body.size() == 64, "chunked body of exactly 20000 bytes: status " + std::to_string(res.status));
+		}
+		{
+			Response res = postWithoutLength(std::string(30000, 'x'));
+			check(res.status == 413, "body of 30000 bytes without Content-Length: status " + std::to_string(res.status));
+			expectAlive("body of 30000 bytes without Content-Length");
+		}
+		{
+			Response res = postWithoutLength(kInput);
+			check(res.status == 200 && res.body == kHashA, "small body without Content-Length: status " + std::to_string(res.status));
+		}
+	}
+
 }
 
 int main() {
@@ -136,6 +184,7 @@ int main() {
 
 	chunkedBodies();
 	contentLengths();
+	bodyLimits();
 
 	server.stop();
 	if (failures() != 0) {

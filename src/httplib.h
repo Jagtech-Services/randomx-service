@@ -1575,6 +1575,19 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
   auto ret = true;
   auto exceed_payload_max_length = false;
 
+  // The limit applies to the body as received, however it is delimited:
+  // a chunked body or one without Content-Length used to be read without
+  // any bound.
+  size_t received = 0;
+  ContentReceiverCore limited = [&](const char *buf, size_t n) {
+    if (n > payload_max_length - received) {
+      exceed_payload_max_length = true;
+      return false;
+    }
+    received += n;
+    return out(buf, n);
+  };
+
   uint64_t len = 0;
   if (has_header(x.headers, "Transfer-Encoding")) {
     // The only transfer coding this server reads is chunked; a body in
@@ -1584,9 +1597,9 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
       status = 400;
       return false;
     }
-    ret = read_content_chunked(strm, out);
+    ret = read_content_chunked(strm, limited);
   } else if (!has_header(x.headers, "Content-Length")) {
-    ret = read_content_without_length(strm, out);
+    ret = read_content_without_length(strm, limited);
   } else if (!parse_content_length(x.headers, len)) {
     // Not a decimal number, out of range, or several that disagree:
     // where the body ends is unknown.
@@ -1598,7 +1611,7 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
       skip_content_with_length(strm, len);
       ret = false;
     } else if (len > 0) {
-      ret = read_content_with_length(strm, len, progress, out);
+      ret = read_content_with_length(strm, len, progress, limited);
     }
   }
 
