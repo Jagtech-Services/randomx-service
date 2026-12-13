@@ -170,6 +170,33 @@ namespace {
 		}
 	}
 
+	// Empty inputs are valid RandomX inputs. They used to reach memcpy with
+	// a null destination, which aborts a build with UndefinedBehaviorSanitizer
+	// (CI runs this test under it).
+	void emptyInputs() {
+		const std::string emptyHash = referenceHash(kKeyA, "");
+		check(emptyHash.size() == 64, "reference hash of the empty input");
+		std::vector<std::pair<std::string, std::string>> seed;
+		seed.push_back(std::make_pair(std::string("RandomX-Seed"), toHex(kKeyA)));
+		{
+			Response res = oneShot(port, httpPost("/hash", "", kBin, seed, false), 30);
+			check(res.status == 200 && res.body == emptyHash, "empty binary /hash body: status " + std::to_string(res.status) +
+				", body " + res.body);
+		}
+		{
+			Response res = oneShot(port, httpPost("/hash", "", kHex, seed, false), 30);
+			check(res.status == 200 && res.body == emptyHash, "empty hex /hash body: status " + std::to_string(res.status));
+		}
+		{
+			// One binary batch entry of length 0, then one of 3 bytes.
+			std::string batch = std::string(1, '\0') + std::string(1, '\3') + "abc";
+			Response res = oneShot(port, httpPost("/batch", batch, "application/x.randomx.batch+bin", seed, false), 30);
+			check(res.status == 200 && res.body == emptyHash + " " + referenceHash(kKeyA, "abc") + " ",
+				"binary batch with a zero-length entry: status " + std::to_string(res.status) + ", body " + res.body);
+		}
+		expectAlive("empty inputs");
+	}
+
 	std::string hashWithHeader(const std::string& name, const std::string& value) {
 		std::vector<std::pair<std::string, std::string>> headers;
 		headers.push_back(std::make_pair(std::string("RandomX-Seed"), toHex(kKeyA)));
@@ -229,6 +256,7 @@ int main() {
 	port = server.port();
 	check(oneShot(port, seedRequest(kKeyA)).status == 204, "POST /seed A");
 
+	emptyInputs();
 	chunkedBodies();
 	contentLengths();
 	bodyLimits();

@@ -201,8 +201,9 @@ namespace randomx {
 			return true;
 		}
 		if (ct == BINARY_FORMAT) {
-			body.resize(input.size());
-			memcpy(body.data(), input.data(), input.size());
+			// assign, not memcpy: an empty body has no data() to copy to,
+			// and memcpy to a null pointer is undefined even for 0 bytes.
+			body.assign(input.begin(), input.end());
 			return true;
 		}
 		res.status = 415;
@@ -247,8 +248,8 @@ namespace randomx {
 					res.status = 400;
 					return false;
 				}
-				body.resize(segmentSize);
-				memcpy(body.data(), input.data() + pos, segmentSize);
+				// A zero-length entry is valid; see readRequestBody.
+				body.assign(input.data() + pos, input.data() + pos + segmentSize);
 				batch.push_back(body);
 				pos += segmentSize;
 			}
