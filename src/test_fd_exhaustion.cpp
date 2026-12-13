@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
 	}
 	startWatchdog(240, "fd_exhaustion");
 
-	Server server(pickPort(45000), 1, lightFlags(), 1);
+	Server server(1, lightFlags(), 1);
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;

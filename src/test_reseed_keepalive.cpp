@@ -56,7 +56,7 @@ namespace {
 
 int main() {
 	startWatchdog(240, "reseed_keepalive");
-	Server server(pickPort(41000), 2, lightFlags(), 2);
+	Server server(2, lightFlags(), 2);
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;

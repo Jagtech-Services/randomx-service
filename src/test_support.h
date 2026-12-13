@@ -102,10 +102,26 @@ namespace testsupport {
 		}).detach();
 	}
 
-	// A port for this test run, derived from the process id so tests run
-	// in parallel do not collide.
-	inline int pickPort(int base) {
-		return base + (int)(getpid() % 1000);
+	// A loopback port that is free right now, chosen by the kernel. Fixed
+	// or process-id based ports can collide with other processes or with
+	// the ephemeral ports of this test's own client connections.
+	inline int freePort() {
+		int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0) {
+			return -1;
+		}
+		sockaddr_in addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sin_family = AF_INET;
+		addr.sin_port = 0;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		socklen_t len = sizeof(addr);
+		int port = -1;
+		if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0 && getsockname(fd, (sockaddr*)&addr, &len) == 0) {
+			port = ntohs(addr.sin_port);
+		}
+		::close(fd);
+		return port;
 	}
 
 	inline std::string httpPost(const std::string& path, const std::string& body, const std::string& contentType,
@@ -308,8 +324,8 @@ namespace testsupport {
 	// path runs under the sanitizers as well.
 	class Server {
 	public:
-		Server(int port, size_t threads, int flags, size_t slots) :
-			port_(port),
+		Server(size_t threads, int flags, size_t slots) :
+			port_(-1),
 			svc_(new randomx::Service(threads, flags, slots, 0)),
 			returned_(false)
 		{
@@ -329,20 +345,36 @@ namespace testsupport {
 		// Whether run() returned (the server stopped serving).
 		bool returned() const { return returned_.load(); }
 
+		// Serves on a free port; tries another one if binding fails (the
+		// port may have been taken since it was chosen).
 		bool start() {
-			thread_ = std::thread([this] {
-				bool ok = svc_->run("127.0.0.1", port_);
-				returned_ = true;
-				if (!ok) {
-					std::cerr << "FAIL: run() returned false on port " << port_ << std::endl;
+			for (int attempt = 0; attempt < 5; ++attempt) {
+				port_ = freePort();
+				if (port_ <= 0) {
+					continue;
 				}
-			});
-			auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-			while (std::chrono::steady_clock::now() < deadline) {
-				if (oneShot(port_, httpGet("/info", false), 5).status == 200) {
-					return true;
+				returned_ = false;
+				int port = port_;
+				thread_ = std::thread([this, port] {
+					if (!svc_->run("127.0.0.1", port)) {
+						std::cerr << "run() returned false on port " << port << std::endl;
+					}
+					returned_ = true;
+				});
+				auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+				while (std::chrono::steady_clock::now() < deadline && !returned_.load()) {
+					if (oneShot(port_, httpGet("/info", false), 5).status == 200) {
+						return true;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
 				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				if (!returned_.load()) {
+					// Bound but not answering: give up.
+					stop();
+					return false;
+				}
+				// Could not bind: run() has returned; try another port.
+				thread_.join();
 			}
 			return false;
 		}

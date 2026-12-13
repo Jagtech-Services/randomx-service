@@ -221,7 +221,7 @@ namespace {
 
 int main() {
 	startWatchdog(240, "http_hardening");
-	Server server(pickPort(44000), 2, lightFlags(), 1);
+	Server server(2, lightFlags(), 1);
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;

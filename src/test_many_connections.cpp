@@ -199,7 +199,7 @@ int main() {
 		return 1;
 	}
 
-	Server server(pickPort(42000), 2, lightFlags(), 1);
+	Server server(2, lightFlags(), 1);
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;

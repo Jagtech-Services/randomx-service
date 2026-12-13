@@ -119,7 +119,7 @@ namespace {
 
 int main() {
 	startWatchdog(280, "slot_builds");
-	Server server(pickPort(43000), 2, lightFlags(), 3);
+	Server server(2, lightFlags(), 3);
 	BuildGate gate;
 	server.service().setBuildHook([&gate](size_t slot, const std::string& seedHex) { gate.hook(slot, seedHex); });
 	if (!server.start()) {
