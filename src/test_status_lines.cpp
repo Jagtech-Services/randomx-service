@@ -89,11 +89,12 @@ int main() {
 	expectLine(httpGet("/" + std::string(1000, 'a'), false), "HTTP/1.1 414 URI Too Long", "URI over the limit");
 	expectLine(postWithoutType("/hash"), "HTTP/1.1 415 Unsupported Media Type", "hash without a Content-Type");
 	expectLine(hashRequest(kKeyB), "HTTP/1.1 422 Unprocessable Entity", "hash with a seed that is not held");
+	expectLine("GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\nX-A: " + std::string(8000, 'a') + "\r\nX-B: " + std::string(8000, 'b') +
+		"\r\nX-C: " + std::string(1000, 'c') + "\r\n\r\n", "HTTP/1.1 431 Request Header Fields Too Large", "headers over the limit");
 	expectLine(seedRequest(kKeyFail), "HTTP/1.1 500 Internal Server Error", "POST /seed whose build fails");
 
 	// Known to the HTTP layer, not sent by the service today.
 	check(std::string(httplib::detail::status_message(405)) == "Method Not Allowed", "reason phrase of 405");
-	check(std::string(httplib::detail::status_message(431)) == "Request Header Fields Too Large", "reason phrase of 431");
 	check(std::string(httplib::detail::status_message(503)) == "Service Unavailable", "reason phrase of 503");
 	// A status without a known reason phrase gets none, not a wrong one.
 	check(std::string(httplib::detail::status_message(599)).empty(), "no reason phrase for an unknown status");

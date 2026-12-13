@@ -36,6 +36,11 @@
 // in a message; anything beyond is a 414 (request line) or 400.
 #define CPPHTTPLIB_HEADER_MAX_LENGTH 8192
 #define CPPHTTPLIB_HEADER_MAX_COUNT 100
+// Most bytes of a request before its body: the request line, the header
+// lines and the blank line after them; more is a 431. Without it the two
+// limits above let every connection hold 100 lines of 8192 bytes until
+// its request deadline, and the number of connections is not limited.
+#define CPPHTTPLIB_REQUEST_HEAD_MAX_LENGTH (16u * 1024u)
 #define CPPHTTPLIB_REDIRECT_MAX_COUNT 20
 #define CPPHTTPLIB_PAYLOAD_MAX_LENGTH (20000u)
 #define CPPHTTPLIB_WRITE_TIMEOUT_SECOND 5
@@ -2536,6 +2541,9 @@ inline bool parse_request_line(const char *s, size_t len, Request &req) {
 //    four empty lines (CRLF) before it are skipped; more are a 400
 //  - header lines: at most CPPHTTPLIB_HEADER_MAX_LENGTH bytes each and
 //    CPPHTTPLIB_HEADER_MAX_COUNT of them, else 400
+//  - new: the request line and the header lines together hold at most
+//    CPPHTTPLIB_REQUEST_HEAD_MAX_LENGTH bytes, else 431, as soon as the
+//    bytes that break the limit are there
 //  - new: a malformed header line is a 400 (see parse_request_header_line;
 //    it used to be skipped), and so is a bare LF anywhere: every line ends
 //    in CRLF, the blank one after the headers included
@@ -2570,6 +2578,7 @@ public:
     uri_too_long_ = false;
     empty_lines_ = 0;
     header_lines_ = 0;
+    head_bytes_ = 0;
     remaining_ = 0;
     received_ = 0;
     consumed_ = 0;
@@ -2613,6 +2622,7 @@ public:
         if (line == LineIncomplete) { return NeedMore; }
         if (line == LineTooLong) { return fail(414); }
         consume(pos, len);
+        head_bytes_ = len;
         if (len > CPPHTTPLIB_REQUEST_URI_MAX_LENGTH) {
           // Answered once the headers have been read (and ignored).
           uri_too_long_ = true;
@@ -2624,9 +2634,16 @@ public:
       }
       case Headers: {
         auto line = find_line(p, avail, CPPHTTPLIB_HEADER_MAX_LENGTH, len);
-        if (line == LineIncomplete) { return NeedMore; }
         if (line == LineTooLong) { return fail(uri_too_long_ ? 414 : 400); }
+        // What has arrived of a line that is not complete yet counts too:
+        // the answer does not wait for the rest of it.
+        if ((line == LineFound ? len : avail) >
+            CPPHTTPLIB_REQUEST_HEAD_MAX_LENGTH - head_bytes_) {
+          return fail(uri_too_long_ ? 414 : 431);
+        }
+        if (line == LineIncomplete) { return NeedMore; }
         consume(pos, len);
+        head_bytes_ += len;
         if (len == 2 && p[0] == '\r') {
           if (uri_too_long_) { return fail(414); }
           auto result = start_body(payload_max_length);
@@ -2788,6 +2805,8 @@ private:
   bool uri_too_long_;
   int empty_lines_;
   size_t header_lines_;
+  // Bytes of the request line and the header lines read so far.
+  size_t head_bytes_;
   // Body bytes still to come: of the body, or of the current chunk.
   uint64_t remaining_;
   // Body bytes received so far (chunked).

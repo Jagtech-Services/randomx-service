@@ -14,13 +14,14 @@ Limits that apply to every request:
 * the request line (method, URI, version and the CRLF that ends it) may hold at most 256 bytes; otherwise `414 URI Too Long`
 * up to four empty lines (CRLF) before a request line are skipped, as some clients send one after a body; more are a `400 Bad Request`
 * a header line may hold at most 8 KiB and a request at most 100 header fields; otherwise `400 Bad Request`
+* the request line and the header lines together (with the empty line that ends them) may hold at most 16 KiB; otherwise `431 Request Header Fields Too Large`
 * every line ends in CRLF, and a header line is a name (letters, digits and ``!#$%&'*+-.^_`|~``), the colon right after it and a value without control characters other than tab; a bare LF, a header line without a colon, with white space before the colon or starting with white space (a continuation line), or any other malformed header line is a `400 Bad Request`
 * a request with a body (`POST`) must announce its length with `Content-Length` or send it chunked (`Transfer-Encoding: chunked`); otherwise `411 Length Required`
 * the request body may hold at most 20000 bytes either way; otherwise `413 Payload Too Large`. A `Content-Length` over the limit is answered at once, without reading the body
 * a malformed `Content-Length` or chunk size, a `Transfer-Encoding` other than `chunked`, a request with both `Transfer-Encoding` and `Content-Length`, or an HTTP/1.0 request with `Transfer-Encoding`, is a `400 Bad Request`
 * a `GET`, `HEAD`, `OPTIONS` or `DELETE` request has no body: one with `Transfer-Encoding`, or with a `Content-Length` other than 0, is a `400 Bad Request`
 
-After a `400`, `411`, `413` or `414` caused by these limits the service closes the connection.
+After a `400`, `411`, `413`, `414` or `431` caused by these limits the service closes the connection.
 
 ### GET /info
 

@@ -51,7 +51,7 @@ Each slot holds a 256 MiB cache and, in full-memory mode, a 2080 MiB dataset: pl
 
 ### Limits
 
-* A request body may hold at most 20000 bytes (`413` otherwise) and must be sent with `Content-Length` or chunked (`411` otherwise); a request line at most 256 bytes (`414` otherwise), a header line at most 8 KiB, and a request at most 100 header fields. See [doc/API.md](doc/API.md) for the details.
+* A request body may hold at most 20000 bytes (`413` otherwise) and must be sent with `Content-Length` or chunked (`411` otherwise); a request line at most 256 bytes (`414` otherwise), a header line at most 8 KiB, a request at most 100 header fields, and the request line and headers together at most 16 KiB (`431` otherwise). See [doc/API.md](doc/API.md) for the details.
 * Every connection uses a file descriptor. When the service runs out of them it stops accepting for 100 ms at a time, logs it once, and keeps serving the connections it has. Raise the open file limit (for example `LimitNOFILE=65536` in a systemd unit) to at least the number of connections you expect plus a few dozen.
 
 ## Use cases
@@ -116,7 +116,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `seed_being_built`: hashes for a seed that is being built are answered `403` or `422` at once and leave no connection behind, and a client that then sends the seed and retries gets its hash from a single build;
 * `http_hardening`: malformed, ambiguous and oversized requests (chunk sizes, `Content-Length`, `Transfer-Encoding`, long request lines and headers, malformed request lines and header lines, bare CRs and LFs, bodies over 20000 bytes, empty inputs);
 * `oversized_bodies`: a declared body over 20000 bytes is a `413` at once, and clients that keep sending one are cut off without the body being read;
-* `status_lines`: every status the service sends has its own reason phrase (`411 Length Required`, `414 URI Too Long`, ...);
+* `status_lines`: every status the service sends has its own reason phrase (`411 Length Required`, `414 URI Too Long`, `431 Request Header Fields Too Large`, ...);
 * `request_smuggling`: a `GET`, `HEAD`, `OPTIONS` or `DELETE` with a body is a `400` and closes the connection, so a request hidden in that body is never served;
 * `fd_exhaustion`: running out of file descriptors;
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;

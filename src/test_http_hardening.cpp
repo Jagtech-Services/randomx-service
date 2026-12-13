@@ -253,6 +253,69 @@ namespace {
 		return httpPost("/hash", kInput, kBin, headers, false);
 	}
 
+	// The head of a hash request for kInput (its request line, header
+	// lines and the blank line after them), padded with header lines to
+	// exactly `size` bytes.
+	std::string headOfSize(size_t size) {
+		std::string head = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nConnection: close\r\nContent-Length: " +
+			std::to_string(std::string(kInput).size()) + "\r\n";
+		// A padding line is "X-Pad: ", its value and CRLF: 9 bytes or more.
+		size_t left = size - head.size() - 2;
+		while (left > 0) {
+			size_t line = left < 8000 ? left : 8000;
+			if (left - line > 0 && left - line < 9) {
+				line -= 9;
+			}
+			head += "X-Pad: " + std::string(line - 9, 'a') + "\r\n";
+			left -= line;
+		}
+		return head + "\r\n";
+	}
+
+	// The status at once, and the connection is closed after it.
+	void expectClosedWith(const std::string& request, int want, const std::string& what) {
+		RawConn conn;
+		check(conn.open(port, 10), what + ": connect");
+		auto start = std::chrono::steady_clock::now();
+		Response res = conn.request(request);
+		long long ms = millisSince(start);
+		check(res.status == want && ms < 2000, what + ": status " + std::to_string(res.status) + " after " +
+			std::to_string(ms) + " ms, want " + std::to_string(want) + " at once");
+		check(conn.peerClosed(2000), what + ": the connection is closed after the " + std::to_string(want));
+	}
+
+	// The request line and the header lines together may hold 16 KiB: more
+	// is a 431. Only each line (8 KiB) and their number (100) used to be
+	// limited, so a connection could hold 100 lines of 8 KiB, 40 times a
+	// body, until its request deadline.
+	void headLimit() {
+		{
+			std::string head = headOfSize(16384);
+			check(head.size() == 16384, "a head of 16384 bytes");
+			Response res = oneShot(port, head + kInput, 30);
+			check(res.status == 200 && res.body == kHashA, "head of 16384 bytes: status " + std::to_string(res.status));
+		}
+		expectClosedWith(headOfSize(16385) + kInput, 431, "head of 16385 bytes");
+		expectClosedWith(hashWithHeader("X-Pad", std::string(8180, 'a') + "\r\nX-Pad2: " + std::string(8180, 'b')), 431,
+			"two header lines of 8 KiB");
+		{
+			std::string request = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+			for (int i = 0; i < 98; ++i) {
+				request += "X-Pad: " + std::string(8192 - 9, 'a') + "\r\n";
+			}
+			expectClosedWith(request + "Content-Length: 0\r\n\r\n", 431, "98 header lines of 8192 bytes");
+		}
+		// Answered when the bytes over the limit are there, not when the
+		// line they belong to is complete (or the request deadline passes).
+		expectClosedWith("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: " + std::string(8000, 'a') + "\r\nX-Pad2: " +
+			std::string(8000, 'b') + "\r\nX-Pad3: " + std::string(1000, 'c'), 431, "head over 16 KiB that stops in a header line");
+		// A request line too long as well is still a 414.
+		expectClosedWith("GET /" + std::string(1000, 'a') + " HTTP/1.1\r\nX-Pad: " + std::string(8000, 'a') + "\r\nX-Pad2: " +
+			std::string(8000, 'b') + "\r\n\r\n", 414, "request line over 256 bytes with a head over 16 KiB");
+		expectAlive("heads over 16 KiB");
+	}
+
 	void headerLimits() {
 		{
 			std::vector<std::pair<std::string, std::string>> headers;
@@ -479,6 +542,7 @@ int main() {
 	bodyLimits();
 	ambiguousFraming();
 	headerLimits();
+	headLimit();
 	malformedHeaderLines();
 	emptyLinesBeforeRequest();
 	requestTargets();
