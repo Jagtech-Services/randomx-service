@@ -6,7 +6,8 @@ The service speaks HTTP/1.1 with keep-alive. A connection stays open for up to 5
 
 Deadlines:
 * a request must arrive in full within 5 seconds of its first byte, however fast the client keeps sending, and the client must read each response in full within 5 seconds of when it is ready; otherwise the service closes the connection (without an answer, or with the rest of the response unsent)
-* a `/hash` or `/batch` request that has waited at least 1 second and whose client has closed or reset its connection by the time a hash worker gets to it is not computed (the connection is closed; see `abandoned_requests` in `GET /info`). A client that keeps its connection open is answered however long its request waits, and so is a client that closed only its sending side right after its request
+* a `/hash` or `/batch` request that has waited at least 1 second and whose client has closed or reset its connection by the time a hash worker gets to it is not computed (the connection is closed; see `abandoned_requests` in `GET /info`). A client that keeps its connection open is answered however long its request waits
+* a client may close only its sending side (a half-close) after its last request and still read every answer, including those of requests it pipelined before it, provided the end of its stream has already arrived when the service has read that last request, as it has when both come in one TCP segment. An end of stream that arrives later cannot be told apart from a client that has gone away: the request is then dropped as above if it has waited 1 second when a hash worker gets to it. A client that wants its answers should keep its sending side open until it has them
 
 Limits that apply to every request:
 * the request line (method, URI, version and the CRLF that ends it) may hold at most 256 bytes; otherwise `414 URI Too Long`
