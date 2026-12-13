@@ -310,7 +310,8 @@ namespace testsupport {
 	public:
 		Server(int port, size_t threads, int flags, size_t slots) :
 			port_(port),
-			svc_(new randomx::Service(threads, flags, slots, 0))
+			svc_(new randomx::Service(threads, flags, slots, 0)),
+			returned_(false)
 		{
 		}
 
@@ -325,13 +326,15 @@ namespace testsupport {
 		randomx::Service& service() { return *svc_; }
 		int port() const { return port_; }
 
+		// Whether run() returned (the server stopped serving).
+		bool returned() const { return returned_.load(); }
+
 		bool start() {
-			randomx::Service* svc = svc_;
-			int port = port_;
-			thread_ = std::thread([svc, port] {
-				if (!svc->run("127.0.0.1", port)) {
-					std::cerr << "FAIL: cannot listen on port " << port << std::endl;
-					std::_Exit(2);
+			thread_ = std::thread([this] {
+				bool ok = svc_->run("127.0.0.1", port_);
+				returned_ = true;
+				if (!ok) {
+					std::cerr << "FAIL: run() returned false on port " << port_ << std::endl;
 				}
 			});
 			auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -354,6 +357,7 @@ namespace testsupport {
 	private:
 		int port_;
 		randomx::Service* svc_;
+		std::atomic<bool> returned_;
 		std::thread thread_;
 	};
 

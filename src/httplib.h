@@ -43,6 +43,9 @@
 // Server threads that read requests and write responses (hashing happens
 // elsewhere, see Response::defer).
 #define CPPHTTPLIB_IO_THREAD_COUNT 4
+// How long the server stops accepting after accept() ran out of file
+// descriptors or memory, before it tries again.
+#define CPPHTTPLIB_ACCEPT_BACKOFF_MSECOND 100
 #define CPPHTTPLIB_USE_POLL
 #if defined(__linux__) && !defined(CPPHTTPLIB_NO_EPOLL)
 #define CPPHTTPLIB_USE_EPOLL
@@ -410,6 +413,10 @@ public:
 
   void set_error_handler(Handler handler);
   void set_logger(Logger logger);
+  // Receives one line about a server-side problem that is not tied to a
+  // request (for example accept() running out of file descriptors).
+  // Default: standard error.
+  void set_error_logger(std::function<void(const std::string &)> logger);
 
   void set_keep_alive_max_count(size_t count);
   void set_payload_max_length(size_t length);
@@ -445,6 +452,7 @@ private:
   void expire_idle_connections();
   void close_connection(detail::ServerConnection *conn);
   int next_timeout_ms();
+  void log_error(const std::string &message);
 
   bool routing(Request &req, Response &res);
   bool handle_file_request(Request &req, Response &res);
@@ -478,6 +486,12 @@ private:
   bool io_running_;
   std::deque<std::shared_ptr<detail::ServerExchange>> completed_;
   std::deque<detail::ServerConnection *> readable_;
+
+  // accept() backoff, used by the polling thread only.
+  bool accept_paused_;
+  std::chrono::steady_clock::time_point accept_resume_;
+  unsigned long accept_failures_;
+  std::function<void(const std::string &)> error_logger_;
 
   std::string base_dir_;
   Handler file_request_handler_;
@@ -2736,7 +2750,8 @@ inline Server::Server()
       payload_max_length_(CPPHTTPLIB_PAYLOAD_MAX_LENGTH),
       io_thread_count_(CPPHTTPLIB_IO_THREAD_COUNT), is_running_(false),
       stop_requested_(false), svr_sock_(INVALID_SOCKET),
-      poller_(new detail::Poller()), io_running_(false) {
+      poller_(new detail::Poller()), io_running_(false),
+      accept_paused_(false), accept_failures_(0) {
 #ifndef _WIN32
   signal(SIGPIPE, SIG_IGN);
 #endif
@@ -2776,6 +2791,11 @@ inline void Server::set_error_handler(Handler handler) {
 }
 
 inline void Server::set_logger(Logger logger) { logger_ = logger; }
+
+inline void
+Server::set_error_logger(std::function<void(const std::string &)> logger) {
+  error_logger_ = logger;
+}
 
 inline void Server::set_keep_alive_max_count(size_t count) {
   keep_alive_max_count_ = count;
@@ -3058,6 +3078,8 @@ inline bool Server::listen_internal() {
   }
 
   is_running_ = true;
+  accept_paused_ = false;
+  accept_failures_ = 0;
 
   std::vector<std::thread> threads;
   {
@@ -3118,6 +3140,13 @@ inline bool Server::listen_internal() {
 
 inline int Server::next_timeout_ms() {
   int timeout = 1000;
+  if (accept_paused_) {
+    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    accept_resume_ - std::chrono::steady_clock::now())
+                    .count() +
+                1;
+    if (left < timeout) { timeout = left > 0 ? static_cast<int>(left) : 0; }
+  }
   std::lock_guard<std::mutex> lock(idle_mutex_);
   if (!idle_.empty()) {
     auto expiry = idle_.front()->idle_since +
@@ -3136,6 +3165,11 @@ inline bool Server::poll_loop() {
   std::vector<void *> ready;
   for (;;) {
     if (stop_requested_) { return true; }
+
+    if (accept_paused_ && std::chrono::steady_clock::now() >= accept_resume_) {
+      accept_paused_ = false;
+      poller_->set_listener_enabled(true);
+    }
 
     ready.clear();
     bool listener_ready = false;
@@ -3173,9 +3207,44 @@ inline bool Server::accept_connections() {
       auto err = detail::socket_error();
       if (detail::is_would_block(err)) { return true; }
 #ifndef _WIN32
-      if (err == EINTR || err == ECONNABORTED || err == EPROTO) { continue; }
-#endif
+      if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
+        // Out of file descriptors or memory. The connection stays in the
+        // kernel's queue; stop polling the listener for a moment instead
+        // of spinning on it, and never close it: the service keeps
+        // serving its open connections and accepts again once
+        // descriptors are free. Logged once per episode.
+        if (accept_failures_++ == 0) {
+          log_error(std::string("accept() failed: ") + strerror(err) +
+                    "; not accepting new connections for " +
+                    std::to_string(CPPHTTPLIB_ACCEPT_BACKOFF_MSECOND) +
+                    " ms at a time until it succeeds again (raise the "
+                    "open file limit, for example LimitNOFILE)");
+        }
+        accept_paused_ = true;
+        accept_resume_ =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(CPPHTTPLIB_ACCEPT_BACKOFF_MSECOND);
+        poller_->set_listener_enabled(false);
+        return true;
+      }
+      if (err == EBADF || err == EINVAL || err == ENOTSOCK || err == EFAULT ||
+          err == EOPNOTSUPP) {
+        // The listening socket itself is unusable.
+        log_error(std::string("accept() failed: ") + strerror(err) +
+                  "; the server stops");
+        return false;
+      }
+      // ECONNABORTED, EINTR, EPROTO, EPERM and the network errors accept(2)
+      // says to treat like EAGAIN: try the next connection.
+      continue;
+#else
       return false;
+#endif
+    }
+    if (accept_failures_ > 0) {
+      log_error("accepting connections again after " +
+                std::to_string(accept_failures_) + " failed attempts");
+      accept_failures_ = 0;
     }
 #ifndef __linux__
 #ifndef _WIN32
@@ -3243,6 +3312,14 @@ inline void Server::expire_idle_connections() {
     }
   }
   for (auto conn : expired) { close_connection(conn); }
+}
+
+inline void Server::log_error(const std::string &message) {
+  if (error_logger_) {
+    error_logger_(message);
+  } else {
+    fprintf(stderr, "%s\n", message.c_str());
+  }
 }
 
 inline void Server::close_connection(detail::ServerConnection *conn) {

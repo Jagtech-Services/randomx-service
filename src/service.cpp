@@ -33,6 +33,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "thread_pool.h"
 #include "utility.h"
 #include "hex.h"
+#include "log.h"
 #include <stdexcept>
 #include <locale>
 #include <iostream>
@@ -415,6 +416,9 @@ namespace randomx {
 		// service listens: a failure stops the service at startup.
 		data_->pool_.reset(new ThreadPool(*this, data_->threads_));
 		data_->slots_.start();
+		data_->server_.set_error_logger([](const std::string& message) {
+			logLine("http: " + message);
+		});
 
 		auto options = [this](const httplib::Request& req, httplib::Response& res) {
 			if (!allowCors("POST", req, res)) {
