@@ -2485,7 +2485,8 @@ inline bool parse_request_line(const char *s, Request &req) {
 // noted:
 //  - request line: at most CPPHTTPLIB_REQUEST_URI_MAX_LENGTH bytes with its
 //    CRLF, else 414 once the headers are read; a line with no LF in its
-//    first CPPHTTPLIB_HEADER_MAX_LENGTH bytes is a 414 at once
+//    first CPPHTTPLIB_HEADER_MAX_LENGTH bytes is a 414 at once. New: up to
+//    four empty lines (CRLF) before it are skipped; more are a 400
 //  - header lines: at most CPPHTTPLIB_HEADER_MAX_LENGTH bytes each and
 //    CPPHTTPLIB_HEADER_MAX_COUNT of them, else 400
 //  - new: a malformed header line is a 400 (see parse_request_header_line;
@@ -2519,6 +2520,7 @@ public:
     state_ = RequestLine;
     status_ = -1;
     uri_too_long_ = false;
+    empty_lines_ = 0;
     header_lines_ = 0;
     remaining_ = 0;
     received_ = 0;
@@ -2548,6 +2550,17 @@ public:
       size_t len = 0;
       switch (state_) {
       case RequestLine: {
+        // Empty lines before a request line are skipped, as RFC 9112
+        // section 2.2 asks (a client may end a POST body with an extra
+        // CRLF), but only a few, and they do not start a request.
+        if (avail > 0 && p[0] == '\r') {
+          if (avail < 2) { return NeedMore; }
+          if (p[1] == '\n') {
+            if (++empty_lines_ > kMaxEmptyLines) { return fail(400); }
+            pos += 2;
+            break;
+          }
+        }
         auto line = find_line(p, avail, CPPHTTPLIB_HEADER_MAX_LENGTH, len);
         if (line == LineIncomplete) { return NeedMore; }
         if (line == LineTooLong) { return fail(414); }
@@ -2719,9 +2732,13 @@ private:
     return NeedMore;
   }
 
+  // Empty lines skipped before a request line, at most kMaxEmptyLines.
+  static const int kMaxEmptyLines = 4;
+
   State state_;
   int status_;
   bool uri_too_long_;
+  int empty_lines_;
   size_t header_lines_;
   // Body bytes still to come: of the body, or of the current chunk.
   uint64_t remaining_;

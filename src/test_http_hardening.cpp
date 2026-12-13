@@ -339,6 +339,33 @@ namespace {
 		expectAlive("malformed header lines");
 	}
 
+	// RFC 9112 section 2.2: a server should skip an empty line (CRLF) before
+	// a request line, which some clients send after a POST body. Up to four
+	// are skipped; they used to make the request line a 400.
+	void emptyLinesBeforeRequest() {
+		{
+			Response res = oneShot(port, "\r\nGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 30);
+			check(res.status == 200, "GET /info after an empty line: status " + std::to_string(res.status));
+		}
+		{
+			RawConn conn;
+			check(conn.open(port, 30), "connect for a hash with an extra CRLF");
+			Response first = conn.request(hashRequest(kKeyA) + "\r\n");
+			check(first.status == 200 && first.body == kHashA, "hash followed by an extra CRLF: status " +
+				std::to_string(first.status));
+			Response second = conn.request(hashRequest(kKeyA));
+			check(second.status == 200 && second.body == kHashA, "the next hash on that connection: status " +
+				std::to_string(second.status));
+		}
+		{
+			Response res = oneShot(port, "\r\n\r\n\r\n\r\nGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 30);
+			check(res.status == 200, "GET /info after four empty lines: status " + std::to_string(res.status));
+		}
+		expectRefusedLine("\r\n\r\n\r\n\r\n\r\nGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "five empty lines before a request");
+		expectRefusedLine("\nGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "a bare LF before a request");
+		expectAlive("empty lines before a request");
+	}
+
 }
 
 int main() {
@@ -358,6 +385,7 @@ int main() {
 	ambiguousFraming();
 	headerLimits();
 	malformedHeaderLines();
+	emptyLinesBeforeRequest();
 
 	server.stop();
 	if (failures() != 0) {
