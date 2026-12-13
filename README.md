@@ -28,7 +28,9 @@ Each slot is `empty`, `building` or `ready`, and holds one seed. `POST /seed` wi
 * a hash with the seed being built (or waiting to be built), or with the seed the slot held before, is answered `422` at once: no hash waits for a build. Before the first seed has been built every hash is answered `403`, also while that first build is under way;
 * another `POST /seed` with the same seed waits for that build instead of starting a second one; a `POST /seed` with yet another seed is built after it. A client that gives up on a waiting `POST /seed` does not stop the build, and its connection is closed about a second after it has left, not kept until the build ends.
 
-A client that gets a `403` or `422` sends the seed with `POST /seed`, which joins the build in progress (or starts one) and returns once the seed is ready, and then retries the hash. go-xmr-lib does this by itself from version 1.2.0 (1.1.0 does it for a `403` only); it bounds `POST /seed` at 2 minutes and `/hash` at 10 seconds, shorter than a full-memory build.
+A client that gets a `403` or `422` sends the seed with `POST /seed`, which joins the build in progress (or starts one) and returns once the seed is ready, and then retries the hash. go-xmr-lib does this by itself from version 1.2.0, which gives a `POST /seed` 2 minutes and a hash 10 seconds.
+
+go-xmr-lib 1.1.0 gives every request 10 seconds, `POST /seed` included, which is less than a full-memory build takes: its first `POST /seed` for a seed that has to be built times out while the build goes on, its calls fail in the meantime, and a later `POST /seed` joins the build and succeeds. It sends the seed by itself after a `403` only: a `422` for a seed that was evicted it returns as an error until its seed changes or it is restarted. Prefer 1.2.0 or later with this service.
 
 A full-memory build takes about 15 to 30 seconds on an idle 4-core machine, depending on `-threads` (see `last_build_ms` in `GET /info`); a light-mode build takes about a second.
 
@@ -43,7 +45,9 @@ That suits the ways a build happens in a pool:
 * pre-warming the next seed, which is known about two hours ahead: nobody waits for that build;
 * a seed that is not held, after a restart or at an epoch change without pre-warming: its hashes are answered `403` or `422` at once and cost almost no CPU, so the build gets the CPU that hashing gives up.
 
-The case to watch is a seed still in use that was evicted while hashing with the other seeds keeps every CPU busy: its clients wait in `POST /seed` for the whole build, and go-xmr-lib gives up on a `POST /seed` after 2 minutes. Keep `-seeds` at 3 or more so that the seeds in use are not evicted, or lower `-build-nice`; `-build-nice 0` builds at the priority of hashing, as before this option. On other systems the option has no effect. The startup output shows the value in use (`Build nice: 10`).
+The case to watch is a seed still in use that was evicted while hashing with the other seeds keeps every CPU busy: its clients wait in `POST /seed` for the whole build, and go-xmr-lib gives up on a `POST /seed` after 2 minutes (1.1.0 after 10 seconds). Keep `-seeds` at 3 or more so that the seeds in use are not evicted, or lower `-build-nice`; `-build-nice 0` builds at the priority of hashing, as before this option. On other systems the option has no effect. The startup output shows the value in use (`Build nice: 10`).
+
+Other programs count as well. A nice value works against every busy thread the scheduler keeps in the same group as the service, not only against the service's own hashing: that group is the service's control group where CPU control is on for it (a container, or a systemd unit with `CPUWeight=` set), otherwise its session where autogroups are on (`kernel.sched_autogroup_enabled`, the default in most distributions), otherwise the whole machine. A pool process or a monerod that keeps the CPUs busy at normal priority in that group slows a build exactly as hashing does, also while the service has nothing to hash, and after a restart that is the time during which every hash is answered `403`. On a 4-core machine with four busy loops of another program, a light-mode build took 7 seconds instead of 0.6 when they ran in the service's session, and 1 second when they ran in sessions of their own. A service started as its own systemd unit has a session of its own, so with autogroups on only its own hashing competes with its builds. Where the service shares its group with other busy programs, run it with `-build-nice 0`.
 
 ### Memory
 
@@ -94,6 +98,8 @@ Supported options:
   -log               Log all HTTP requests to stdout
   -help              Display this message
 ```
+
+The service keeps no state and handles no signals: `SIGTERM` or `SIGINT` ends it at once, also in the middle of a build. Requests in flight then end with a connection error, a waiting `POST /seed` included, and a restarted service holds no seed until one is sent (every hash is a `403` until then). Clients are expected to retry; go-xmr-lib sends the seed again after a `403`.
 
 `-log` writes one line for each request: the client's address, the method and the path (percent-decoded) in double quotes, the status, the size of the response body and the `Referer` in double quotes. In the two quoted fields every byte outside printable ASCII, the double quote and the backslash are written as `\xHH`, so a request cannot add a line to the log or end a field early.
 
