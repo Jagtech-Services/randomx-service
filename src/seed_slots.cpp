@@ -40,11 +40,8 @@ namespace randomx {
 
 	namespace {
 
-		std::string shortSeed(const std::string& seedHex) {
-			if (seedHex.size() <= 16) {
-				return seedHex.empty() ? std::string("(empty)") : seedHex;
-			}
-			return seedHex.substr(0, 16) + "...";
+		std::string describeSeed(const std::string& seedHex) {
+			return seedHex.empty() ? std::string("(empty)") : seedHex;
 		}
 
 		uint64_t millisSince(std::chrono::steady_clock::time_point start) {
@@ -357,8 +354,8 @@ namespace randomx {
 
 			{
 				std::ostringstream msg;
-				msg << "seed slot " << victim << ": building seed " << shortSeed(request->seedHex)
-					<< (replaced.empty() ? std::string(" into an empty slot") : " (evicting " + shortSeed(replaced) + ")")
+				msg << "seed slot " << victim << ": building seed " << describeSeed(request->seedHex)
+					<< (replaced.empty() ? std::string(" into an empty slot") : " (evicting " + describeSeed(replaced) + ")")
 					<< ", waited " << drainMs << " ms for in-flight hashes";
 				logLine(msg.str());
 			}
@@ -397,7 +394,7 @@ namespace randomx {
 
 			if (ok) {
 				std::ostringstream msg;
-				msg << "seed slot " << victim << ": seed " << shortSeed(request->seedHex) << " ready after "
+				msg << "seed slot " << victim << ": seed " << describeSeed(request->seedHex) << " ready after "
 					<< buildMs << " ms (" << (fullMemory() ? "cache and dataset" : "cache only, light mode") << ")";
 				logLine(msg.str());
 			}

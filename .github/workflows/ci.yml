@@ -30,3 +30,51 @@ jobs:
       # The service's tests run the real HTTP server in-process, cache-only.
       - name: Service tests
         run: ctest --test-dir build --output-on-failure
+
+  # The service's tests again under ThreadSanitizer and under
+  # AddressSanitizer with UndefinedBehaviorSanitizer: they run the server's
+  # I/O threads, hash workers and slot builder concurrently.
+  sanitizers:
+    name: sanitizer (${{ matrix.sanitizer }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sanitizer: thread
+            flags: -fsanitize=thread
+            # The reference vector suite runs interpreted virtual machines,
+            # which take minutes under ThreadSanitizer. It runs in the
+            # Release job and under AddressSanitizer.
+            ctest_args: -E algorithm_reference_vectors
+          - sanitizer: address,undefined
+            flags: -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+            ctest_args: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # ThreadSanitizer cannot map its shadow memory with the larger mmap
+      # randomization of recent kernels.
+      - name: Reduce mmap randomization for ThreadSanitizer
+        if: matrix.sanitizer == 'thread'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          "-DCMAKE_C_FLAGS=${{ matrix.flags }}"
+          "-DCMAKE_CXX_FLAGS=${{ matrix.flags }}"
+          "-DCMAKE_EXE_LINKER_FLAGS=${{ matrix.flags }}"
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+
+      - name: Service tests
+        env:
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure ${{ matrix.ctest_args }}
