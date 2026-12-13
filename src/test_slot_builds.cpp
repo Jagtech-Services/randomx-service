@@ -152,6 +152,12 @@ int main() {
 	{
 		std::string body = info(port);
 		check(contains(body, "\"seeds\": [\"" + b + "\", \"" + a + "\"]"), "/info while C builds lists A and B only: " + body);
+		check(contains(body, "{\"slot\": 0, \"state\": \"ready\", \"seed\": \"" + a + "\"}") &&
+			contains(body, "{\"slot\": 1, \"state\": \"ready\", \"seed\": \"" + b + "\"}") &&
+			contains(body, "{\"slot\": 2, \"state\": \"building\", \"seed\": \"" + c + "\"}"),
+			"/info while C builds shows slot states: " + body);
+		check(contains(body, "\"builds\": 2,\n"), "/info while C builds counts 2 builds: " + body);
+		check(contains(body, "\"mode\": \"light\",\n"), "/info reports light mode: " + body);
 	}
 	// A resident seed: answered at once, no build.
 	{
@@ -189,6 +195,11 @@ int main() {
 	auto seedD = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyD), 120); });
 	check(gate.waitBuilding(d), "build of D started");
 	expectUnknown(port, kKeyB, "hash with B while D builds in its slot");
+	{
+		std::string body = info(port);
+		check(contains(body, "{\"slot\": 1, \"state\": \"building\", \"seed\": \"" + d + "\"}"),
+			"/info while D builds shows it in the slot of B: " + body);
+	}
 	expectUnknown(port, kKeyD, "hash with D while D builds");
 	expectHash(port, kKeyA, kHashA, "hash with A while D builds");
 	expectHash(port, kKeyC, wantC.c_str(), "hash with C while D builds");
@@ -198,6 +209,11 @@ int main() {
 	expectUnknown(port, kKeyB, "hash with B after it was evicted");
 	expectHash(port, kKeyA, kHashA, "hash with A after D");
 	check(gate.builds(a) == 1 && gate.builds(b) == 1 && gate.builds(d) == 1, "one build per seed");
+	{
+		std::string body = info(port);
+		check(contains(body, "\"builds\": 4,\n"), "/info counts 4 builds: " + body);
+		check(contains(body, "{\"slot\": 1, \"state\": \"ready\", \"seed\": \"" + d + "\"}"), "/info after D: " + body);
+	}
 
 	server.stop();
 	if (failures() != 0) {

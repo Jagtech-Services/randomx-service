@@ -202,7 +202,7 @@ namespace {
 			if (info) {
 				check(info->body.find("\"algorithm\": \"rx/0\"") != std::string::npos, label + ": /info default algorithm: " + info->body);
 				check(info->body.find("\"algorithms\": [\"rx/0\", \"rx/2\"]") != std::string::npos, label + ": /info algorithms: " + info->body);
-				check(info->body.find("\"seed\": null") != std::string::npos, label + ": /info seed before seeding: " + info->body);
+				check(info->body.find("\n	\"seed\": null,") != std::string::npos, label + ": /info seed before seeding: " + info->body);
 				check(info->body.find("\"hashes\": 0\n") != std::string::npos, label + ": /info hash counter starts at zero: " + info->body);
 			}
 		}
