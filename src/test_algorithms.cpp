@@ -40,9 +40,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "service.h"
 #include "../RandomX/src/randomx.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -113,9 +115,10 @@ namespace {
 		return out;
 	}
 
-	bool waitForServerUp(int port) {
+	// False once run() has returned (it could not bind the port).
+	bool waitForServerUp(int port, const std::atomic<bool>& returned) {
 		auto deadline = steady_clock::now() + seconds(10);
-		while (steady_clock::now() < deadline) {
+		while (steady_clock::now() < deadline && !returned.load()) {
 			httplib::Client cli(kHost, port, 1);
 			auto res = cli.Get("/info");
 			if (res && res->status == 200) {
@@ -171,17 +174,33 @@ namespace {
 
 	// One service instance with the given flags, seed slot count and
 	// default algorithm, serving on its own port for the life of the test.
+	// The port may be taken, for example as the local port of a client
+	// connection (the ports chosen lie in the ephemeral range): then other
+	// ports are tried.
 	struct Instance {
 		Instance(int port, int flags, size_t slots, const char* defaultAlgorithm) :
 			port_(port),
 			svc_(new randomx::Service(2, flags, slots, randomx::Service::parseAlgorithm(defaultAlgorithm)))
 		{
 			auto* svc = svc_;
-			std::thread([svc, port] { svc->run(kHost, port); }).detach();
-			if (!waitForServerUp(port)) {
-				std::cerr << "FAIL: server never came up on port " << port << std::endl;
-				std::_Exit(2);
+			for (int attempt = 0; attempt < 8; ++attempt) {
+				port_ = port + attempt * 2003;
+				auto returned = std::make_shared<std::atomic<bool>>(false);
+				int p = port_;
+				std::thread([svc, p, returned] {
+					svc->run(kHost, p);
+					returned->store(true);
+				}).detach();
+				if (waitForServerUp(port_, *returned)) {
+					return;
+				}
+				if (!returned->load()) {
+					break;
+				}
+				std::cerr << "port " << port_ << " is taken; trying another" << std::endl;
 			}
+			std::cerr << "FAIL: server never came up on port " << port_ << std::endl;
+			std::_Exit(2);
 		}
 		int port_;
 		// Deliberately leaked: the server thread keeps using it until the

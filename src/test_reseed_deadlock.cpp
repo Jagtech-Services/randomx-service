@@ -45,6 +45,7 @@ Design notes:
 #include <condition_variable>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -82,9 +83,10 @@ namespace {
 	constexpr int kWorkerThreads = 3;
 	constexpr int kSeedSlots = 2;
 
-	bool waitForServerUp(const char* host, int port, milliseconds timeout) {
+	// False once run() has returned (it could not bind the port).
+	bool waitForServerUp(const char* host, int port, milliseconds timeout, const std::atomic<bool>& returned) {
 		auto deadline = steady_clock::now() + timeout;
-		while (steady_clock::now() < deadline) {
+		while (steady_clock::now() < deadline && !returned.load()) {
 			httplib::Client cli(host, port, 1);
 			auto res = cli.Get("/info");
 			if (res && res->status == 200) {
@@ -126,11 +128,27 @@ int main() {
 	// fast, while still exercising the exact production code path.
 	randomx::Service svc(kWorkerThreads, 0, kSeedSlots);
 
-	std::thread serverThread([&] {
-		svc.run(host, port);
-	});
-
-	if (!waitForServerUp(host, port, milliseconds(5000))) {
+	// The port may be taken, for example as the local port of a client
+	// connection (it lies in the ephemeral range): then try others. The
+	// server thread is never joined (the process ends with _Exit).
+	bool up = false;
+	for (int attempt = 0; attempt < 8 && !up; ++attempt) {
+		if (attempt > 0) {
+			std::cerr << "port " << port << " is taken; trying another" << std::endl;
+			port += 2003;
+		}
+		auto returned = std::make_shared<std::atomic<bool>>(false);
+		int p = port;
+		std::thread([&svc, host, p, returned] {
+			svc.run(host, p);
+			returned->store(true);
+		}).detach();
+		up = waitForServerUp(host, port, milliseconds(5000), *returned);
+		if (!up && !returned->load()) {
+			break;
+		}
+	}
+	if (!up) {
 		std::cerr << "FAIL: server never came up on " << host << ":" << port << std::endl;
 		std::_Exit(2);
 	}
