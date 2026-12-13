@@ -105,7 +105,8 @@ namespace randomx {
 
 		enum class SeedResult { Resident, Pending };
 
-		// Allocates every slot's cache (and dataset in full-memory mode).
+		// Allocates every slot's cache (and dataset in full-memory mode); in
+		// light mode it also initializes slot 0's cache (see machineCache).
 		// flags are the effective RandomX flags (without RANDOMX_FLAG_V2);
 		// autoFlags allows falling back from large pages and from full memory
 		// when an allocation fails. Without it (explicit -flags) the flags are
@@ -132,6 +133,12 @@ namespace randomx {
 		// while the slot is Building with no pins.
 		randomx_cache* cache(int slot) const { return slots_[slot].cache; }
 		randomx_dataset* dataset(int slot) const { return slots_[slot].dataset; }
+		// What a virtual machine is created with (randomx_create_vm), before
+		// any seed has been built: in full-memory mode a dataset and no cache,
+		// in light mode a cache, which the constructor has initialized (for
+		// the empty seed) because the library requires that.
+		randomx_cache* machineCache() const { return fullMemory() ? nullptr : slots_[0].cache; }
+		randomx_dataset* machineDataset() const { return slots_[0].dataset; }
 
 		// Pins the Ready slot holding seedHex (lowercase hex), or the most
 		// recently activated slot when seedHex is null. Returns false when

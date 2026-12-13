@@ -120,9 +120,10 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
 * `slow_clients`: clients that send their requests slowly, never finish them, or do not read their responses do not delay anyone else;
 * `build_nice`: a build runs at the nice value set with `-build-nice` (10 above the rest of the service by default, unchanged with 0), and no other thread's priority changes;
+* `empty_seed`: the empty seed, also as the first seed, is hashed like any other (in light mode with the JIT compiler it used to get wrong hashes);
 * `abandoned_requests`: queued hashes of clients that went away are skipped, and clients still connected are answered, also when they closed their sending side together with their last request (pipelined or not).
 
-CI also runs them under ThreadSanitizer and under AddressSanitizer with UndefinedBehaviorSanitizer. To do the same locally, configure a separate build directory, for example:
+CI also runs them under ThreadSanitizer, under AddressSanitizer with UndefinedBehaviorSanitizer, and in an optimized build with assertions enabled (the Release build compiles them out, RandomX's included). To do the same locally, configure a separate build directory, for example:
 
 ```
 cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -131,7 +132,14 @@ cmake --build build-tsan --parallel
 ctest --test-dir build-tsan --output-on-failure -E algorithm_reference_vectors
 ```
 
-(The reference vector suite runs interpreted virtual machines, which take minutes under ThreadSanitizer.)
+(The reference vector suite runs interpreted virtual machines, which take minutes under ThreadSanitizer.) For assertions:
+
+```
+cmake -S . -B build-assert -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g" "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g"
+cmake --build build-assert --parallel
+ctest --test-dir build-assert --output-on-failure
+```
 
 ## RandomX Service API
 

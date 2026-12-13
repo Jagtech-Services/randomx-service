@@ -142,6 +142,19 @@ namespace randomx {
 		}
 		try {
 			allocate(slots, flags, autoFlags);
+			if (!fullMemory()) {
+				// A light-mode virtual machine is created with a cache, which
+				// the library requires to be initialized: the machine compiles
+				// code from it and remembers its key, and later skips a cache
+				// with the same key at the same address. Machines used to be
+				// created with slot 0's cache as allocated, so they remembered
+				// the empty key with code compiled from nothing, and the empty
+				// seed, built into slot 0 as the first seed, was then hashed
+				// with that code: a wrong hash. So slot 0's cache is initialized
+				// here, for the empty seed; the slot itself stays Empty. This
+				// costs light mode one cache initialization at startup.
+				randomx_init_cache(slots_[0].cache, "", 0);
+			}
 		}
 		catch (...) {
 			releaseMemory();

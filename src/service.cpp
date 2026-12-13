@@ -82,13 +82,18 @@ namespace randomx {
 		if (algorithm == AlgorithmRx2) {
 			flags |= RANDOMX_FLAG_V2;
 		}
-		auto* machine = randomx_create_vm((randomx_flags)flags, data_->slots_.cache(0), data_->slots_.dataset(0));
+		// No seed has been built yet. The library takes a cache only if it
+		// is initialized: none in full-memory mode, and in light mode the
+		// one SeedSlots has initialized for this purpose.
+		randomx_cache* cache = data_->slots_.machineCache();
+		randomx_dataset* dataset = data_->slots_.machineDataset();
+		auto* machine = randomx_create_vm((randomx_flags)flags, cache, dataset);
 		if (machine == nullptr && (flags & RANDOMX_FLAG_LARGE_PAGES)) {
 			// The scratchpad could not be placed in large pages (the pool
 			// is typically sized for the datasets only). Fall back to
 			// regular pages for this machine instead of refusing to start.
 			flags &= ~RANDOMX_FLAG_LARGE_PAGES;
-			machine = randomx_create_vm((randomx_flags)flags, data_->slots_.cache(0), data_->slots_.dataset(0));
+			machine = randomx_create_vm((randomx_flags)flags, cache, dataset);
 		}
 		if (machine == nullptr) {
 			throw std::runtime_error("randomx_create_vm failed");

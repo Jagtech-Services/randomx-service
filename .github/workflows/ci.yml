@@ -31,6 +31,33 @@ jobs:
       - name: Service tests
         run: ctest --test-dir build --output-on-failure
 
+  # The same with assertions enabled: the Release build defines NDEBUG, which
+  # compiles out every assert, those of the RandomX library included (it
+  # checks there what it is given, for example that a virtual machine is
+  # created with an initialized cache).
+  assertions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g"
+          "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g"
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+
+      - name: RandomX library tests
+        run: ./build/RandomX/randomx-tests
+
+      - name: Service tests
+        run: ctest --test-dir build --output-on-failure
+
   # The service's tests again under ThreadSanitizer and under
   # AddressSanitizer with UndefinedBehaviorSanitizer: they run the server's
   # I/O threads, hash workers and slot builder concurrently.
