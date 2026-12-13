@@ -383,6 +383,44 @@ namespace {
 		expectAlive("empty lines before a request");
 	}
 
+	// The Connection header is a list of case-insensitive tokens (RFC 9110
+	// section 7.6.1). Only "close" and "Keep-Alive" written exactly so used
+	// to count.
+	void connectionTokens() {
+		const std::string head = "GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+		const char* const closing[] = { "Connection: Close\r\n", "Connection: TE, close\r\n",
+			"Connection: keep-alive\r\nConnection: CLOSE\r\n" };
+		for (const char* header : closing) {
+			std::string what = std::string("GET /info with ") + header;
+			for (size_t p = what.find("\r\n"); p != std::string::npos; p = what.find("\r\n")) {
+				what.replace(p, 2, p + 2 == what.size() ? "" : " and ");
+			}
+			RawConn conn;
+			check(conn.open(port, 10), what + ": connect");
+			Response res = conn.request(head + header + "\r\n");
+			check(res.status == 200 && res.headers.find("Connection: close\r\n") != std::string::npos,
+				what + ": status " + std::to_string(res.status) + ", want 200 with Connection: close");
+			check(conn.peerClosed(2000), what + ": the connection is closed after the response");
+		}
+		// HTTP/1.0 keeps the connection only when asked to, in any case.
+		{
+			RawConn conn;
+			check(conn.open(port, 10), "connect for HTTP/1.0 with keep-alive");
+			Response first = conn.request("GET /info HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+			check(first.status == 200, "HTTP/1.0 GET /info with keep-alive: status " + std::to_string(first.status));
+			Response second = conn.request("GET /info HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+			check(second.status == 200, "a second HTTP/1.0 GET /info on that connection: status " +
+				std::to_string(second.status));
+		}
+		{
+			RawConn conn;
+			check(conn.open(port, 10), "connect for HTTP/1.0 without keep-alive");
+			Response res = conn.request("GET /info HTTP/1.0\r\n\r\n");
+			check(res.status == 200, "HTTP/1.0 GET /info: status " + std::to_string(res.status));
+			check(conn.peerClosed(2000), "the connection is closed after an HTTP/1.0 response");
+		}
+	}
+
 }
 
 int main() {
@@ -403,6 +441,7 @@ int main() {
 	headerLimits();
 	malformedHeaderLines();
 	emptyLinesBeforeRequest();
+	connectionTokens();
 
 	server.stop();
 	if (failures() != 0) {

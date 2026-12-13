@@ -1650,6 +1650,41 @@ inline bool read_content_chunked(Stream &strm, ContentReceiverCore out) {
   return true;
 }
 
+// Whether the Connection header lists option: it holds a comma-separated
+// list of case-insensitive tokens, possibly over several header lines (RFC
+// 9110 section 7.6.1), so "Connection: Close" and "Connection: TE, close"
+// both ask to close.
+inline bool has_connection_option(const Headers &headers, const char *option) {
+  auto option_len = strlen(option);
+  auto range = headers.equal_range("Connection");
+  for (auto it = range.first; it != range.second; ++it) {
+    const auto &value = it->second;
+    size_t begin = 0;
+    while (begin <= value.size()) {
+      auto comma = value.find(',', begin);
+      if (comma == std::string::npos) { comma = value.size(); }
+      auto b = begin;
+      auto e = comma;
+      while (b < e && (value[b] == ' ' || value[b] == '\t')) {
+        ++b;
+      }
+      while (e > b && (value[e - 1] == ' ' || value[e - 1] == '\t')) {
+        --e;
+      }
+      if (e - b == option_len) {
+        size_t i = 0;
+        while (i < option_len && ::tolower(static_cast<unsigned char>(value[b + i])) ==
+                                     ::tolower(static_cast<unsigned char>(option[i]))) {
+          ++i;
+        }
+        if (i == option_len) { return true; }
+      }
+      begin = comma + 1;
+    }
+  }
+  return false;
+}
+
 inline bool is_chunked_transfer_encoding(const Headers &headers) {
   return !strcasecmp(get_header_value(headers, "Transfer-Encoding", 0, ""),
                      "chunked");
@@ -3223,11 +3258,13 @@ inline bool Server::write_response(Stream &strm, bool last_connection,
   }
 
   // Headers
-  if (last_connection || req.get_header_value("Connection") == "close") {
+  if (last_connection ||
+      detail::has_connection_option(req.headers, "close")) {
     res.set_header("Connection", "close");
   }
 
-  if (!last_connection && req.get_header_value("Connection") == "Keep-Alive") {
+  if (!last_connection &&
+      detail::has_connection_option(req.headers, "keep-alive")) {
     res.set_header("Connection", "Keep-Alive");
   }
 
@@ -3866,11 +3903,11 @@ inline void Server::handle(detail::ServerConnection *conn, int status) {
     res.status = status;
     ex->connection_close = true;
   } else {
-    if (req.get_header_value("Connection") == "close") {
+    if (detail::has_connection_option(req.headers, "close")) {
       ex->connection_close = true;
     }
     if (req.version == "HTTP/1.0" &&
-        req.get_header_value("Connection") != "Keep-Alive") {
+        !detail::has_connection_option(req.headers, "keep-alive")) {
       ex->connection_close = true;
     }
   }

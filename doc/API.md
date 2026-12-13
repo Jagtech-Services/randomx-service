@@ -2,7 +2,7 @@
 
 ### Connections
 
-The service speaks HTTP/1.1 with keep-alive. A connection stays open for up to 5 seconds without a request and for up to 5000 requests; send `Connection: close` to close it after a response. Any number of connections may be open at once: they hold no thread while idle, while a request is still arriving or while a response waits for the client to read it. Hash requests are computed by `threads` workers in the order they arrive.
+The service speaks HTTP/1.1 with keep-alive. A connection stays open for up to 5 seconds without a request and for up to 5000 requests; send `Connection: close` (in any letter case, also among other tokens) to close it after a response. Any number of connections may be open at once: they hold no thread while idle, while a request is still arriving or while a response waits for the client to read it. Hash requests are computed by `threads` workers in the order they arrive.
 
 Deadlines:
 * a request must arrive in full within 5 seconds of its first byte, however fast the client keeps sending, and the client must read each response in full within 5 seconds of when it is ready; otherwise the service closes the connection (without an answer, or with the rest of the response unsent)
