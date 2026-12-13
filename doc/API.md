@@ -10,7 +10,7 @@ Deadlines:
 * a client may close only its sending side (a half-close) after its last request and still read every answer, including those of requests it pipelined before it, provided the end of its stream has already arrived when the service has read that last request, as it has when both come in one TCP segment. An end of stream that arrives later cannot be told apart from a client that has gone away: the request is then dropped as above if it has waited 1 second when a hash worker gets to it. A client that wants its answers should keep its sending side open until it has them
 
 Limits that apply to every request:
-* the request line is a method, the request target and `HTTP/1.1` or `HTTP/1.0`, with one space between them. The target holds visible ASCII characters only (anything else percent-encoded, as RFC 3986 asks): a space, a control character (a bare CR too) or a byte above 0x7e in it is a `400 Bad Request`
+* the request line is a method (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`; any other, such as `TRACE` or `CONNECT`, is a `400 Bad Request`), the request target and `HTTP/1.1` or `HTTP/1.0`, with one space between them. The target holds visible ASCII characters only (anything else percent-encoded, as RFC 3986 asks): a space, a control character (a bare CR too) or a byte above 0x7e in it is a `400 Bad Request`
 * the request line (method, URI, version and the CRLF that ends it) may hold at most 256 bytes; otherwise `414 URI Too Long`
 * up to four empty lines (CRLF) before a request line are skipped, as some clients send one after a body; more are a `400 Bad Request`
 * a header line may hold at most 8 KiB and a request at most 100 header fields; otherwise `400 Bad Request`
@@ -19,9 +19,12 @@ Limits that apply to every request:
 * a request with a body (`POST`) must announce its length with `Content-Length` or send it chunked (`Transfer-Encoding: chunked`); otherwise `411 Length Required`
 * the request body may hold at most 20000 bytes either way; otherwise `413 Payload Too Large`. A `Content-Length` over the limit is answered at once, without reading the body
 * a malformed `Content-Length` or chunk size, a `Transfer-Encoding` other than `chunked`, a request with both `Transfer-Encoding` and `Content-Length`, or an HTTP/1.0 request with `Transfer-Encoding`, is a `400 Bad Request`
+* a chunked body ends with its last (empty) chunk: trailer fields after it are a `400 Bad Request`
 * a `GET`, `HEAD`, `OPTIONS` or `DELETE` request has no body: one with `Transfer-Encoding`, or with a `Content-Length` other than 0, is a `400 Bad Request`
+* a request body is used as it is sent and never decoded: one with a `Content-Encoding` header that names a coding (`gzip`, `deflate`, ... in any letter case; anything but `identity`) is a `415 Unsupported Media Type`
+* `Expect: 100-continue` is not answered with an interim response: send the body without waiting for one. A client that waits for it sends no body, and its connection is closed when the request's 5 seconds are over
 
-After a `400`, `411`, `413`, `414` or `431` caused by these limits the service closes the connection.
+After a `400`, `411`, `413`, `414`, `415` or `431` caused by these limits the service closes the connection.
 
 ### GET /info
 

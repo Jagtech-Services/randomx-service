@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "test_support.h"
 
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -419,6 +420,35 @@ namespace {
 		expectAlive("malformed header lines");
 	}
 
+	// A body is hashed as it is sent, so one in a content coding is a 415.
+	// Only "Content-Encoding: gzip" in exactly that spelling used to be:
+	// with any other coding or spelling a client that compresses its
+	// bodies got a 200 with the hash of the compressed bytes.
+	void contentCodings() {
+		const char* const refused[] = { "Content-Encoding: gzip\r\n", "Content-Encoding: GZIP\r\n", "Content-Encoding: x-gzip\r\n",
+			"Content-Encoding: deflate\r\n", "Content-Encoding: br\r\n", "Content-Encoding: zstd\r\n",
+			"Content-Encoding: gzip, identity\r\n", "Content-Encoding: identity,br\r\n",
+			"Content-Encoding: identity\r\nContent-Encoding: \tcompress \r\n", "content-encoding:gzip\r\n" };
+		for (const char* lines : refused) {
+			std::string what = std::string("hash with ") + lines;
+			for (size_t p = what.find("\r\n"); p != std::string::npos; p = what.find("\r\n")) {
+				what.replace(p, 2, p + 2 == what.size() ? "" : " and ");
+			}
+			expectClosedWith(hashWithLines(lines), 415, what);
+		}
+		// "identity" is no coding, and neither is an empty list.
+		const char* const accepted[] = { "Content-Encoding: identity\r\n", "Content-Encoding: Identity\r\n",
+			"Content-Encoding: identity , IDENTITY\r\n", "Content-Encoding:\r\n", "Content-Encoding: ,\r\n" };
+		RawConn conn;
+		check(conn.open(port, 30), "connect for bodies without a coding");
+		for (const char* lines : accepted) {
+			Response res = conn.request(hashWithLines(lines));
+			check(res.status == 200 && res.body == kHashA, std::string("hash with ") + std::string(lines, strlen(lines) - 2) +
+				": status " + std::to_string(res.status));
+		}
+		expectAlive("content codings");
+	}
+
 	// RFC 9112 section 2.2: a server should skip an empty line (CRLF) before
 	// a request line, which some clients send after a POST body. Up to four
 	// are skipped; they used to make the request line a 400.
@@ -544,6 +574,7 @@ int main() {
 	headerLimits();
 	headLimit();
 	malformedHeaderLines();
+	contentCodings();
 	emptyLinesBeforeRequest();
 	requestTargets();
 	connectionTokens();

@@ -1695,6 +1695,35 @@ inline bool is_chunked_transfer_encoding(const Headers &headers) {
                      "chunked");
 }
 
+// Whether a Content-Encoding header names a coding: anything in its
+// comma-separated list (RFC 9110 section 8.4), over all its header lines,
+// other than "identity", which means none. Coding names are
+// case-insensitive.
+inline bool has_content_coding(const Headers &headers) {
+  auto range = headers.equal_range("Content-Encoding");
+  for (auto it = range.first; it != range.second; ++it) {
+    const auto &value = it->second;
+    size_t begin = 0;
+    while (begin <= value.size()) {
+      auto comma = value.find(',', begin);
+      if (comma == std::string::npos) { comma = value.size(); }
+      auto b = begin;
+      auto e = comma;
+      while (b < e && (value[b] == ' ' || value[b] == '\t')) {
+        ++b;
+      }
+      while (e > b && (value[e - 1] == ' ' || value[e - 1] == '\t')) {
+        --e;
+      }
+      if (e > b && strcasecmp(value.substr(b, e - b).c_str(), "identity")) {
+        return true;
+      }
+      begin = comma + 1;
+    }
+  }
+  return false;
+}
+
 // Every Content-Length header of a message: one or more equal decimal
 // numbers that fit in 64 bits. Never throws.
 inline bool parse_content_length(const Headers &headers, uint64_t &len) {
@@ -2783,7 +2812,11 @@ private:
       if (chunked || len > 0) { return fail(400); }
       return complete();
     }
-    if (req.get_header_value("Content-Encoding") == "gzip") { return fail(415); }
+    // The body is used as it is sent and never decoded, so one in a
+    // content coding is refused. Only "gzip" spelled exactly so used to
+    // be: with "GZIP", "deflate" or "gzip, identity" the encoded bytes
+    // were taken for the content.
+    if (has_content_coding(req.headers)) { return fail(415); }
     if (chunked) {
       state_ = ChunkSize;
       return NeedMore;
