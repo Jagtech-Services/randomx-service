@@ -370,7 +370,10 @@ namespace randomx {
 			building_ = request;
 			size_t victim = chooseVictim();
 			Slot& slot = slots_[victim];
-			std::string replaced = slot.state == State::Ready ? slot.seedHex : std::string();
+			// The empty seed is a valid seed, so whether the slot held one is
+			// kept apart from the seed it held.
+			bool evicting = slot.state == State::Ready;
+			std::string replaced = evicting ? slot.seedHex : std::string();
 			// From here on no new hash can pin the victim, and requests for
 			// its old seed get 422.
 			slot.state = State::Building;
@@ -384,7 +387,7 @@ namespace randomx {
 			{
 				std::ostringstream msg;
 				msg << "seed slot " << victim << ": building seed " << describeSeed(request->seedHex)
-					<< (replaced.empty() ? std::string(" into an empty slot") : " (evicting " + describeSeed(replaced) + ")")
+					<< (evicting ? " (evicting " + describeSeed(replaced) + ")" : std::string(" into an empty slot"))
 					<< ", waited " << drainMs << " ms for in-flight hashes";
 				logLine(msg.str());
 			}
