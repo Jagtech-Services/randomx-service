@@ -55,6 +55,12 @@
 // How long the server stops accepting after accept() ran out of file
 // descriptors or memory, before it tries again.
 #define CPPHTTPLIB_ACCEPT_BACKOFF_MSECOND 100
+// How often the server looks whether the clients of the deferred responses
+// it was asked to watch are still there (Response::close_when_client_gone),
+// and how long such a response has waited at least before its connection
+// is closed: the same second after which a queued hash is dropped.
+#define CPPHTTPLIB_WATCH_INTERVAL_MSECOND 250
+#define CPPHTTPLIB_WATCH_AFTER_MSECOND 1000
 #define CPPHTTPLIB_USE_POLL
 #if defined(__linux__) && !defined(CPPHTTPLIB_NO_EPOLL)
 #define CPPHTTPLIB_USE_EPOLL
@@ -324,6 +330,13 @@ struct Response {
   // has gone away. Only valid inside a Server handler, or for a deferred
   // response until it is sent; may be called from any thread.
   bool client_gone() const;
+  // For a deferred response that may wait long with nobody looking after
+  // its client: from now on the server closes the connection once the
+  // client has gone (as client_gone() tells) and the response has waited
+  // CPPHTTPLIB_WATCH_AFTER_MSECOND. The function defer() returned may
+  // still be called afterwards and then sends nothing. Only valid inside
+  // a Server handler, after defer().
+  void close_when_client_gone();
 
   Response()
       : status(-1), content_provider_resource_length(0), exchange_(nullptr),
@@ -483,6 +496,8 @@ private:
   void expire_parked_connections();
   void close_connection(detail::ServerConnection *conn);
   void close_expired_connection(detail::ServerConnection *conn);
+  void watch(const std::shared_ptr<detail::ServerExchange> &ex);
+  void close_watched_connections();
   int next_timeout_ms();
   void log_error(const std::string &message);
 
@@ -520,6 +535,15 @@ private:
   bool io_running_;
   std::deque<std::shared_ptr<detail::ServerExchange>> completed_;
   std::deque<detail::ServerConnection *> readable_;
+
+  // Deferred exchanges whose connection is closed when the client has
+  // gone (Response::close_when_client_gone). The polling thread looks at
+  // them every CPPHTTPLIB_WATCH_INTERVAL_MSECOND while there are any.
+  std::mutex watch_mutex_;
+  std::list<std::weak_ptr<detail::ServerExchange>> watched_;
+  std::atomic<bool> watching_;
+  // Used by the polling thread only.
+  std::chrono::steady_clock::time_point next_watch_;
 
   // accept() backoff, used by the polling thread only.
   bool accept_paused_;
@@ -3217,7 +3241,7 @@ private:
 class ServerExchange : public std::enable_shared_from_this<ServerExchange> {
 public:
   ServerExchange(Server &server, ServerConnection *c)
-      : server(server), conn(c), last_connection(false),
+      : server(server), conn(c), client_left(false), last_connection(false),
         connection_close(false), completed(false) {}
 
   ~ServerExchange() {
@@ -3229,8 +3253,21 @@ public:
     ex->server.complete(ex);
   }
 
+  static void watch(const std::shared_ptr<ServerExchange> &ex) {
+    ex->server.watch(ex);
+  }
+
   Server &server;
+  // The connection, until the response is written to it. Once the handler
+  // has deferred its response, conn_mutex guards it and client_left: the
+  // polling thread may close the connection of a watched exchange (see
+  // Server::close_watched_connections) while a thread completes it or asks
+  // whether the client has gone.
+  std::mutex conn_mutex;
   ServerConnection *conn;
+  // The connection was closed because the client had gone.
+  bool client_left;
+  std::chrono::steady_clock::time_point watched_since;
   Request req;
   Response res;
   bool last_connection;
@@ -3241,9 +3278,16 @@ public:
 } // namespace detail
 
 inline bool Response::client_gone() const {
-  if (exchange_ == nullptr || exchange_->conn == nullptr) { return false; }
+  if (exchange_ == nullptr) { return false; }
+  std::lock_guard<std::mutex> lock(exchange_->conn_mutex);
   auto conn = exchange_->conn;
+  if (conn == nullptr) { return exchange_->client_left; }
   return !conn->end_of_stream && detail::peer_closed(conn->sock);
+}
+
+inline void Response::close_when_client_gone() {
+  assert(exchange_ != nullptr && deferred_);
+  detail::ServerExchange::watch(exchange_->shared_from_this());
 }
 
 inline std::function<void()> Response::defer() {
@@ -3258,7 +3302,7 @@ inline Server::Server()
       payload_max_length_(CPPHTTPLIB_PAYLOAD_MAX_LENGTH),
       io_thread_count_(CPPHTTPLIB_IO_THREAD_COUNT), is_running_(false),
       stop_requested_(false), svr_sock_(INVALID_SOCKET),
-      poller_(new detail::Poller()), io_running_(false),
+      poller_(new detail::Poller()), io_running_(false), watching_(false),
       accept_paused_(false), accept_failures_(0) {
 #ifndef _WIN32
   signal(SIGPIPE, SIG_IGN);
@@ -3624,6 +3668,11 @@ inline bool Server::listen_internal() {
     parked_.clear();
   }
   for (auto conn : parked) { close_connection(conn); }
+  {
+    std::lock_guard<std::mutex> lock(watch_mutex_);
+    watched_.clear();
+    watching_ = false;
+  }
 
   is_running_ = false;
   stop_requested_ = false;
@@ -3631,7 +3680,7 @@ inline bool Server::listen_internal() {
 }
 
 inline int Server::next_timeout_ms() {
-  int timeout = 1000;
+  int timeout = watching_ ? CPPHTTPLIB_WATCH_INTERVAL_MSECOND : 1000;
   if (accept_paused_) {
     auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                     accept_resume_ - std::chrono::steady_clock::now())
@@ -3682,6 +3731,7 @@ inline bool Server::poll_loop() {
     if (listener_ready && !accept_connections()) { return false; }
 
     expire_parked_connections();
+    close_watched_connections();
   }
 }
 
@@ -3839,6 +3889,56 @@ inline void Server::close_expired_connection(detail::ServerConnection *conn) {
     detail::set_abortive_close(conn->sock);
   }
   close_connection(conn);
+}
+
+inline void Server::watch(const std::shared_ptr<detail::ServerExchange> &ex) {
+  ex->watched_since = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(watch_mutex_);
+  watched_.push_back(ex);
+  watching_ = true;
+}
+
+// Closes the connections of watched exchanges whose clients have gone. A
+// deferred response is otherwise looked at again only when it is completed,
+// and until then its connection stays open: with clients that give up
+// sooner than their responses take, and ask again on a new connection,
+// those add up to the descriptor limit. The exchange itself stays with
+// whoever completes it; its response is then sent nowhere. Runs on the
+// polling thread.
+inline void Server::close_watched_connections() {
+  if (!watching_) { return; }
+  auto now = std::chrono::steady_clock::now();
+  if (now < next_watch_) { return; }
+  next_watch_ =
+      now + std::chrono::milliseconds(CPPHTTPLIB_WATCH_INTERVAL_MSECOND);
+  std::vector<detail::ServerConnection *> gone;
+  {
+    std::lock_guard<std::mutex> lock(watch_mutex_);
+    for (auto it = watched_.begin(); it != watched_.end();) {
+      bool keep = false;
+      // Not watched any more once it is completed (its response is about
+      // to be written) or was dropped unanswered.
+      auto ex = it->lock();
+      if (ex && !ex->completed) {
+        std::lock_guard<std::mutex> conn_lock(ex->conn_mutex);
+        auto conn = ex->conn;
+        if (conn != nullptr) {
+          if (now - ex->watched_since >=
+                  std::chrono::milliseconds(CPPHTTPLIB_WATCH_AFTER_MSECOND) &&
+              !conn->end_of_stream && detail::peer_closed(conn->sock)) {
+            ex->conn = nullptr;
+            ex->client_left = true;
+            gone.push_back(conn);
+          } else {
+            keep = true;
+          }
+        }
+      }
+      it = keep ? std::next(it) : watched_.erase(it);
+    }
+    if (watched_.empty()) { watching_ = false; }
+  }
+  for (auto conn : gone) { close_connection(conn); }
 }
 
 inline void Server::log_error(const std::string &message) {
@@ -4045,8 +4145,13 @@ inline void Server::handle(detail::ServerConnection *conn, int status) {
 }
 
 inline void Server::finish(detail::ServerExchange &ex) {
-  auto conn = ex.conn;
-  ex.conn = nullptr;
+  detail::ServerConnection *conn;
+  {
+    std::lock_guard<std::mutex> lock(ex.conn_mutex);
+    conn = ex.conn;
+    ex.conn = nullptr;
+  }
+  // Already answered, or closed because the client had gone.
   if (conn == nullptr) { return; }
 
   auto &res = ex.res;

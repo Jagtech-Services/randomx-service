@@ -684,6 +684,12 @@ namespace randomx {
 				// running). No thread waits for it.
 				auto result = data_->slots_.seed(std::string(body.data(), body.size()), [out]() -> SeedSlots::SeedCallback {
 					std::function<void()> done = out->defer();
+					// A build can take longer than a client waits (go-xmr-lib
+					// 1.1.0 gives up after 10 s and sends the seed again
+					// with its next call): the connection of a client that
+					// has gone is closed then, not when the build is done.
+					// The build itself goes on.
+					out->close_when_client_gone();
 					return [out, done](bool ok) {
 						out->status = ok ? 204 : 500;
 						done();

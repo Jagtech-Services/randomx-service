@@ -26,7 +26,7 @@ Each slot is `empty`, `building` or `ready`, and holds one seed. `POST /seed` wi
 
 * hashes with the seeds in the other slots are served as usual;
 * a hash with the seed being built (or waiting to be built), or with the seed the slot held before, is answered `422` at once: no hash waits for a build. Before the first seed has been built every hash is answered `403`, also while that first build is under way;
-* another `POST /seed` with the same seed waits for that build instead of starting a second one; a `POST /seed` with yet another seed is built after it.
+* another `POST /seed` with the same seed waits for that build instead of starting a second one; a `POST /seed` with yet another seed is built after it. A client that gives up on a waiting `POST /seed` does not stop the build, and its connection is closed about a second after it has left, not kept until the build ends.
 
 A client that gets a `403` or `422` sends the seed with `POST /seed`, which joins the build in progress (or starts one) and returns once the seed is ready, and then retries the hash. go-xmr-lib does this by itself from version 1.2.0 (1.1.0 does it for a `403` only); it bounds `POST /seed` at 2 minutes and `/hash` at 10 seconds, shorter than a full-memory build.
 
@@ -124,6 +124,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `build_nice`: a build runs at the nice value set with `-build-nice` (10 above the rest of the service by default, unchanged with 0), and no other thread's priority changes;
 * `empty_seed`: the empty seed, also as the first seed, is hashed like any other (in light mode with the JIT compiler it used to get wrong hashes);
 * `access_log`: the access log holds one well-formed line for each request, whatever its path and `Referer` hold;
+* `seed_waiters`: the connections of clients that gave up on a waiting `POST /seed` are closed while the build still runs, and the clients that wait are answered from that one build;
 * `abandoned_requests`: queued hashes of clients that went away are skipped, and clients still connected are answered, also when they closed their sending side together with their last request (pipelined or not).
 
 CI also runs them under ThreadSanitizer, under AddressSanitizer with UndefinedBehaviorSanitizer, and in an optimized build with assertions enabled (the Release build compiles them out, RandomX's included). To do the same locally, configure a separate build directory, for example:
