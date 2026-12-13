@@ -32,6 +32,10 @@
 #define CPPHTTPLIB_READ_TIMEOUT_SECOND 5
 #define CPPHTTPLIB_READ_TIMEOUT_USECOND 0
 #define CPPHTTPLIB_REQUEST_URI_MAX_LENGTH 256
+// Longest request line or header line read at all, and most header fields
+// in a message; anything beyond is a 414 (request line) or 400.
+#define CPPHTTPLIB_HEADER_MAX_LENGTH 8192
+#define CPPHTTPLIB_HEADER_MAX_COUNT 100
 #define CPPHTTPLIB_REDIRECT_MAX_COUNT 20
 #define CPPHTTPLIB_PAYLOAD_MAX_LENGTH (20000u)
 #define CPPHTTPLIB_WRITE_TIMEOUT_SECOND 5
@@ -1369,22 +1373,56 @@ inline uint64_t get_header_value_uint64(const Headers &headers, const char *key,
   return def;
 }
 
-inline bool read_headers(Stream &strm, Headers &headers) {
-  static std::regex re(R"((.+?):\s*(.+?)\s*\r\n)");
+inline bool is_header_space(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+         c == '\f';
+}
 
+// Splits "Name: value\r\n" into a name and a value without surrounding
+// white space. The value may be empty (a header that is present but empty
+// is not the same as a missing one: an empty RandomX-Algorithm is a 400). A
+// line with no colon after the first character yields nothing and is
+// ignored, as before. This replaces a std::regex match whose recursion depth
+// grew with the line length.
+inline bool parse_header_line(const char *line, size_t len, std::string &key,
+                              std::string &val) {
+  if (len < 2 || line[len - 2] != '\r' || line[len - 1] != '\n') {
+    return false;
+  }
+  len -= 2;
+  size_t colon = 1;
+  while (colon < len && line[colon] != ':') {
+    ++colon;
+  }
+  if (colon >= len) { return false; }
+  size_t begin = colon + 1;
+  while (begin < len && is_header_space(line[begin])) {
+    ++begin;
+  }
+  size_t end = len;
+  while (end > begin && is_header_space(line[end - 1])) {
+    --end;
+  }
+  key.assign(line, colon);
+  val.assign(line + begin, end - begin);
+  return true;
+}
+
+// Fails on end of stream, on a line longer than CPPHTTPLIB_HEADER_MAX_LENGTH
+// and on more than CPPHTTPLIB_HEADER_MAX_COUNT lines.
+inline bool read_headers(Stream &strm, Headers &headers) {
   const auto bufsiz = 2048;
   char buf[bufsiz];
 
-  stream_line_reader reader(strm, buf, bufsiz);
+  stream_line_reader reader(strm, buf, bufsiz, CPPHTTPLIB_HEADER_MAX_LENGTH);
 
-  for (;;) {
+  for (size_t lines = 0;; ++lines) {
     if (!reader.getline()) { return false; }
     if (!strcmp(reader.ptr(), "\r\n")) { break; }
-    std::cmatch m;
-    if (std::regex_match(reader.ptr(), m, re)) {
-      auto key = std::string(m[1]);
-      auto val = std::string(m[2]);
-      headers.emplace(key, val);
+    if (lines >= CPPHTTPLIB_HEADER_MAX_COUNT) { return false; }
+    std::string key, val;
+    if (parse_header_line(reader.ptr(), reader.size(), key, val)) {
+      headers.emplace(std::move(key), std::move(val));
     }
   }
 
@@ -3284,10 +3322,20 @@ inline bool Server::read_request(detail::ServerExchange &ex) {
   constexpr auto bufsiz = 2048;
   char buf[bufsiz];
 
-  detail::stream_line_reader reader(strm, buf, bufsiz);
+  detail::stream_line_reader reader(strm, buf, bufsiz,
+                                    CPPHTTPLIB_HEADER_MAX_LENGTH);
 
-  // Connection has been closed on client
-  if (!reader.getline()) { return false; }
+  if (!reader.getline()) {
+    // A request line too long to read at all: answer without reading
+    // further, and close.
+    if (reader.exceeded()) {
+      res.status = 414;
+      ex.connection_close = true;
+      return true;
+    }
+    // Connection has been closed on client
+    return false;
+  }
 
   // Check if the request URI doesn't exceed the limit
   if (reader.size() > CPPHTTPLIB_REQUEST_URI_MAX_LENGTH) {
@@ -3333,19 +3381,9 @@ inline bool Server::read_request(detail::ServerExchange &ex) {
       return true;
     }
 
-    const auto &content_type = req.get_header_value("Content-Type");
-
-    if (!content_type.find("application/x-www-form-urlencoded")) {
-      detail::parse_query_text(req.body, req.params);
-    } else if (!content_type.find("multipart/form-data")) {
-      std::string boundary;
-      if (!detail::parse_multipart_boundary(content_type, boundary) ||
-          !detail::parse_multipart_formdata(boundary, req.body, req.files)) {
-        res.status = 400;
-        ex.connection_close = true;
-        return true;
-      }
-    }
+    // Bodies are not parsed as forms (urlencoded or multipart): no
+    // handler of this service reads req.params from a body or req.files,
+    // and the multipart parser matched std::regex against body lines.
   }
 
   //Elekto: disable ranges

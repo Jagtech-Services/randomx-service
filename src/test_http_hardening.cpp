@@ -170,6 +170,53 @@ namespace {
 		}
 	}
 
+	std::string hashWithHeader(const std::string& name, const std::string& value) {
+		std::vector<std::pair<std::string, std::string>> headers;
+		headers.push_back(std::make_pair(std::string("RandomX-Seed"), toHex(kKeyA)));
+		headers.push_back(std::make_pair(name, value));
+		return httpPost("/hash", kInput, kBin, headers, false);
+	}
+
+	void headerLimits() {
+		{
+			std::vector<std::pair<std::string, std::string>> headers;
+			headers.push_back(std::make_pair(std::string("RandomX-Seed"), toHex(kKeyA)));
+			headers.push_back(std::make_pair(std::string("RandomX-Algorithm"), std::string()));
+			Response res = oneShot(port, httpPost("/hash", kInput, kBin, headers, false), 30);
+			check(res.status == 400, "empty RandomX-Algorithm header: status " + std::to_string(res.status));
+		}
+		// Used to overflow the stack in std::regex (SIGSEGV) at ~100 KB.
+		expectStatus(hashWithHeader("X-Pad", std::string(100000, 'a')), 400, "header line of 100000 bytes");
+		expectStatus(hashWithHeader("X-Pad", std::string(1000000, 'a')), 400, "header line of 1000000 bytes");
+		expectStatus(hashWithHeader("X-Pad", std::string(9000, 'a')), 400, "header line of 9000 bytes");
+		{
+			Response res = oneShot(port, hashWithHeader("X-Pad", std::string(8000, 'a')), 30);
+			check(res.status == 200 && res.body == kHashA, "header line of 8000 bytes: status " + std::to_string(res.status));
+		}
+		{
+			std::vector<std::pair<std::string, std::string>> headers;
+			for (int i = 0; i < 1000; ++i) {
+				headers.push_back(std::make_pair("X-H" + std::to_string(i), std::string("v")));
+			}
+			expectStatus(httpPost("/hash", kInput, kBin, headers, false), 400, "1000 header fields");
+		}
+		// Header values keep their meaning: surrounding white space is
+		// trimmed, names are case-insensitive, and an empty value is still
+		// a header (an empty RandomX-Algorithm is a 400).
+		{
+			std::string request = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-type:application/x.randomx+bin\r\n"
+				"randomx-seed: \t" + toHex(kKeyA) + " \t\r\nX-Empty:\r\nConnection: close\r\nContent-Length: " +
+				std::to_string(std::string(kInput).size()) + "\r\n\r\n" + kInput;
+			Response res = oneShot(port, request, 30);
+			check(res.status == 200 && res.body == kHashA, "headers without spaces, in lower case, with an empty one: status " +
+				std::to_string(res.status));
+		}
+		// Unchanged: a URI over 256 bytes is a 414; a request line too
+		// long to read at all is a 414 too.
+		expectStatus(httpGet("/" + std::string(1000, 'a'), false), 414, "URI of 1000 bytes");
+		expectStatus(httpGet("/" + std::string(100000, 'a'), false), 414, "URI of 100000 bytes");
+	}
+
 }
 
 int main() {
@@ -185,6 +232,7 @@ int main() {
 	chunkedBodies();
 	contentLengths();
 	bodyLimits();
+	headerLimits();
 
 	server.stop();
 	if (failures() != 0) {

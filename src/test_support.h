@@ -232,10 +232,11 @@ namespace testsupport {
 			return res;
 		}
 
+		// Sends data and reads the response. The response is read even if
+		// sending failed: a server may answer and close before reading
+		// all of an oversized request.
 		Response request(const std::string& data) {
-			if (!send(data)) {
-				return Response();
-			}
+			send(data);
 			return read();
 		}
 
