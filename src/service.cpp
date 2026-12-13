@@ -605,9 +605,9 @@ namespace randomx {
 				info << "],\n";
 				info << "	\"seed_slots\": " << snap.slots.size() << ",\n";
 				// Every slot: "ready" (hashes with its seed are served),
-				// "building" (its seed is being built; hashes with it, and
-				// with the seed it held before, are a 422 until the build is
-				// done) or "empty".
+				// "building" (its seed is being built, and hashes with it are
+				// a 422 until the build is done; the seed it held before is
+				// gone, so hashes with that one are a 422 too) or "empty".
 				info << "	\"slots\": [";
 				for (size_t i = 0; i < snap.slots.size(); ++i) {
 					const SeedSlots::SlotInfo& slot = snap.slots[i];
@@ -628,7 +628,9 @@ namespace randomx {
 				// Hash requests waiting for a hash worker right now.
 				info << "	\"queued_hashes\": " << data_->pool_->queued() << ",\n";
 				// Hash requests dropped unanswered because their client had
-				// gone away before they were computed.
+				// gone away before they were computed (a /batch: before it
+				// was computed to the end; the hashes it had done count in
+				// "hashes").
 				info << "	\"abandoned_requests\": " << data_->abandoned_.load() << ",\n";
 				// "hashes" stays last: clients match "hashes": N followed
 				// by a newline.

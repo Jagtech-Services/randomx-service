@@ -107,7 +107,8 @@ namespace randomx {
 		size_t threads_;
 		std::string origin_;
 		std::atomic<uint64_t> hashes_;
-		// Hash requests dropped because their client had gone away.
+		// Hash requests dropped because their client had gone away,
+		// a /batch also part way.
 		std::atomic<uint64_t> abandoned_;
 		// Variant used when a request carries no RandomX-Algorithm header.
 		int defaultAlgorithm_;

@@ -35,7 +35,7 @@ Returns information about the service instance, in JSON format. It answers at on
 * `seed`: the most recently activated RandomX seed (in hex format), or `null` if there is none or its slot is being rebuilt
 * `seeds`: every seed that can be hashed with right now, most recently used first
 * `seed_slots`: the number of seeds the service can hold at once (`-seeds`)
-* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot; hashes with it, and with the seed the slot held before, get `422` until the build is done) or `empty` (`seed` is `null`)
+* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot, and hashes with it get `422` until the build is done; the seed the slot held before is gone, so hashes with that one get `422` too) or `empty` (`seed` is `null`)
 * `builds`: the number of slot builds completed since the service started
 * `last_build_ms`: how long the last slot build took, in milliseconds
 * `queued_hashes`: the number of `/hash` and `/batch` requests waiting for a hash worker
