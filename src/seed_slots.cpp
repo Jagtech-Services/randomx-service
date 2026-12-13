@@ -289,9 +289,44 @@ namespace randomx {
 		}
 	}
 
-	bool SeedSlots::isResident(const std::string* seedHex) {
+	std::shared_ptr<SeedSlots::BuildRequest> SeedSlots::findRequest(const std::string& seedHex) const {
+		if (building_ && building_->seedHex == seedHex) {
+			return building_;
+		}
+		for (const auto& queued : queue_) {
+			if (queued->seedHex == seedHex) {
+				return queued;
+			}
+		}
+		return std::shared_ptr<BuildRequest>();
+	}
+
+	SeedSlots::Residency SeedSlots::awaitResident(const std::string* seedHex, const WaitFactory& makeWaiter) {
 		std::lock_guard<std::mutex> lock(mutex_);
-		return resolve(seedHex) >= 0;
+		if (resolve(seedHex) >= 0) {
+			return Residency::Resident;
+		}
+		if (stopping_) {
+			return Residency::Missing;
+		}
+		std::shared_ptr<BuildRequest> request;
+		if (seedHex != nullptr) {
+			request = findRequest(*seedHex);
+		}
+		else if (slots_[current_].state == State::Building) {
+			// Builds run one at a time: the slot being built is building_'s.
+			request = building_;
+		}
+		if (!request) {
+			return Residency::Missing;
+		}
+		request->waiters.push_back(makeWaiter());
+		return Residency::Pending;
+	}
+
+	bool SeedSlots::buildPending() {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return building_ || !queue_.empty();
 	}
 
 	SeedSlots::SeedResult SeedSlots::seed(const std::string& seed, const WaitFactory& makeWaiter) {
@@ -315,15 +350,7 @@ namespace randomx {
 			else {
 				// Being built, or queued: wait for that build instead of
 				// starting another one.
-				std::shared_ptr<BuildRequest> request;
-				if (building_ && building_->seedHex == seedHex) {
-					request = building_;
-				}
-				for (size_t q = 0; !request && q < queue_.size(); ++q) {
-					if (queue_[q]->seedHex == seedHex) {
-						request = queue_[q];
-					}
-				}
+				std::shared_ptr<BuildRequest> request = findRequest(seedHex);
 				if (!request) {
 					request = std::make_shared<BuildRequest>();
 					request->seed = seed;

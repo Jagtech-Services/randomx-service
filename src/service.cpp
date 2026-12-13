@@ -383,15 +383,17 @@ namespace randomx {
 		}
 	}
 
-	// A /hash or /batch request waiting for (or running on) a hash worker.
-	// The request and response belong to the deferred exchange, which
-	// stays alive until done() has been called or dropped.
+	// A /hash or /batch request waiting for its seed's build, for a hash
+	// worker, or running on one. The request and response belong to the
+	// deferred exchange, which stays alive until done() has been called or
+	// dropped.
 	struct HashJob {
 		const httplib::Request* req = nullptr;
 		httplib::Response* res = nullptr;
 		std::function<void()> done;
 		int algorithm = 0;
 		bool hasSeed = false;
+		bool isBatch = false;
 		std::string seedHex;
 		std::vector<char> input;
 		std::vector<std::vector<char>> batch;
@@ -408,6 +410,47 @@ namespace randomx {
 		SeedSlots& slots_;
 		SeedSlots::Pin pin_;
 	};
+
+	// Runs on a hash worker: computes a /hash or /batch request and hands
+	// the response back to the server.
+	void Service::computeHashJob(ServiceWorker& w, HashJob& job) {
+		httplib::Response& out = *job.res;
+		SeedSlots::Pin pin;
+		if (!data_->slots_.acquire(job.hasSeed ? &job.seedHex : nullptr, pin)) {
+			out.status = 422;
+			job.done();
+			return;
+		}
+		if (!job.isBatch) {
+			RandomxHash hash;
+			{
+				PinGuard guard(data_->slots_, pin);
+				randomx_vm* vm = bindWorkerToSlot(w, job.algorithm, pin.slot, pin.generation);
+				randomx_calculate_hash(vm, job.input.data(), job.input.size(), hash.data());
+			}
+			data_->hashes_.fetch_add(1);
+			out.status = 200;
+			outputBody(*job.req, out, hash);
+			job.done();
+			return;
+		}
+		const auto& batch = job.batch;
+		std::vector<RandomxHash> hashes;
+		hashes.resize(batch.size());
+		{
+			PinGuard guard(data_->slots_, pin);
+			randomx_vm* vm = bindWorkerToSlot(w, job.algorithm, pin.slot, pin.generation);
+			randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
+			for (size_t i = 1; i < batch.size(); ++i) {
+				randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
+			}
+			randomx_calculate_hash_last(vm, hashes.back().data());
+		}
+		data_->hashes_.fetch_add(hashes.size());
+		out.status = 200;
+		outputBody(*job.req, out, hashes);
+		job.done();
+	}
 
 	Service::Service(size_t threads, int flags, size_t seedSlots, int defaultAlgorithm) :
 		data_(new ServicePrivate(threads == 0 ? 1 : threads, flags, seedSlots == 0 ? ServicePrivate::DefaultSeedSlots : seedSlots,
@@ -435,7 +478,9 @@ namespace randomx {
 		// seed or algorithm, bad body) never waits behind queued hashes.
 		auto startHash = [this](const httplib::Request& req, httplib::Response& res) -> bool {
 			allowCors("POST", req, res);
-			if (!data_->slots_.initialized()) {
+			// No seed was ever set, and none is being built: 403 (the client
+			// should POST /seed first).
+			if (!data_->slots_.initialized() && !data_->slots_.buildPending()) {
 				res.status = 403;
 				return false;
 			}
@@ -447,17 +492,45 @@ namespace randomx {
 				return false;
 			}
 			job.hasSeed = readSeedHeader(req, job.seedHex);
-			// The seed is checked again when the job runs: its slot may be
-			// evicted in between.
-			if (!data_->slots_.isResident(job.hasSeed ? &job.seedHex : nullptr)) {
-				res.status = 422;
-				return false;
-			}
 			job.req = &req;
 			job.res = &res;
 			return true;
 		};
-
+		ServicePrivate* d = data_.get();
+		auto submit = [this, d](const std::shared_ptr<HashJob>& job) {
+			d->pool_->submit([this, d, job](ServiceWorker& w) { computeHashJob(w, *job); });
+		};
+		// A request whose seed is resident goes to the hash workers. One
+		// whose seed is being built, or queued for a build, waits for that
+		// build without a thread (like POST /seed for it) and then goes to
+		// the hash workers. Any other is a 422 (403 before the first seed).
+		auto dispatch = [d, submit](httplib::Response& res, const std::shared_ptr<HashJob>& job) {
+			auto residency = d->slots_.awaitResident(job->hasSeed ? &job->seedHex : nullptr,
+				[d, submit, job, &res]() -> SeedSlots::SeedCallback {
+					job->done = res.defer();
+					return [d, submit, job](bool ok) {
+						if (ok) {
+							// The worker checks the seed again: it may be evicted
+							// before the job runs.
+							submit(job);
+							return;
+						}
+						job->res->status = d->slots_.initialized() ? 422 : 403;
+						job->done();
+					};
+				});
+			switch (residency) {
+			case SeedSlots::Residency::Resident:
+				job->done = res.defer();
+				submit(job);
+				break;
+			case SeedSlots::Residency::Pending:
+				break;
+			case SeedSlots::Residency::Missing:
+				res.status = d->slots_.initialized() ? 422 : 403;
+				break;
+			}
+		};
 		data_->server_
 			.Get("/info", [this](const httplib::Request& req, httplib::Response& res) {
 				allowCors("GET", req, res);
@@ -501,8 +574,9 @@ namespace randomx {
 				info << "],\n";
 				info << "	\"seed_slots\": " << snap.slots.size() << ",\n";
 				// Every slot: "ready" (hashes with its seed are served),
-				// "building" (its seed is being built; hashes with it and
-				// with the seed it held before are a 422) or "empty".
+				// "building" (its seed is being built; hashes with it wait
+				// for the build, hashes with the seed it held before are a
+				// 422) or "empty".
 				info << "	\"slots\": [";
 				for (size_t i = 0; i < snap.slots.size(); ++i) {
 					const SeedSlots::SlotInfo& slot = snap.slots[i];
@@ -554,7 +628,7 @@ namespace randomx {
 					res.status = 204;
 				}
 			})
-			.Post("/hash", [this, startHash, prepareHash](const httplib::Request& req, httplib::Response& res) {
+			.Post("/hash", [startHash, prepareHash, dispatch](const httplib::Request& req, httplib::Response& res) {
 				if (!startHash(req, res)) {
 					return;
 				}
@@ -562,61 +636,18 @@ namespace randomx {
 				if (!readRequestBody(req, res, job->input) || !prepareHash(req, res, *job)) {
 					return;
 				}
-				job->done = res.defer();
-				data_->pool_->submit([this, job](ServiceWorker& w) {
-					httplib::Response& out = *job->res;
-					SeedSlots::Pin pin;
-					if (!data_->slots_.acquire(job->hasSeed ? &job->seedHex : nullptr, pin)) {
-						out.status = 422;
-						job->done();
-						return;
-					}
-					RandomxHash hash;
-					{
-						PinGuard guard(data_->slots_, pin);
-						randomx_vm* vm = bindWorkerToSlot(w, job->algorithm, pin.slot, pin.generation);
-						randomx_calculate_hash(vm, job->input.data(), job->input.size(), hash.data());
-					}
-					data_->hashes_.fetch_add(1);
-					out.status = 200;
-					outputBody(*job->req, out, hash);
-					job->done();
-				});
+				dispatch(res, job);
 			})
-			.Post("/batch", [this, startHash, prepareHash](const httplib::Request& req, httplib::Response& res) {
+			.Post("/batch", [startHash, prepareHash, dispatch](const httplib::Request& req, httplib::Response& res) {
 				if (!startHash(req, res)) {
 					return;
 				}
 				std::shared_ptr<HashJob> job = std::make_shared<HashJob>();
+				job->isBatch = true;
 				if (!readRequestBatch(req, res, job->batch) || !prepareHash(req, res, *job)) {
 					return;
 				}
-				job->done = res.defer();
-				data_->pool_->submit([this, job](ServiceWorker& w) {
-					httplib::Response& out = *job->res;
-					const auto& batch = job->batch;
-					SeedSlots::Pin pin;
-					if (!data_->slots_.acquire(job->hasSeed ? &job->seedHex : nullptr, pin)) {
-						out.status = 422;
-						job->done();
-						return;
-					}
-					std::vector<RandomxHash> hashes;
-					hashes.resize(batch.size());
-					{
-						PinGuard guard(data_->slots_, pin);
-						randomx_vm* vm = bindWorkerToSlot(w, job->algorithm, pin.slot, pin.generation);
-						randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
-						for (size_t i = 1; i < batch.size(); ++i) {
-							randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
-						}
-						randomx_calculate_hash_last(vm, hashes.back().data());
-					}
-					data_->hashes_.fetch_add(hashes.size());
-					out.status = 200;
-					outputBody(*job->req, out, hashes);
-					job->done();
-				});
+				dispatch(res, job);
 			})
 			.Options("/seed", options)
 			.Options("/hash", options)

@@ -27,12 +27,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 // Per-slot builds, one at a time, with -seeds 3:
-//  - while seed C is built, hashes with A and B succeed, a hash with C is
-//    a 422 at once, /info answers, POST /seed for a resident seed returns
-//    at once, and a second POST /seed C waits for the build in progress
-//    and succeeds without a second build;
+//  - while seed C is built, hashes with A and B succeed, a hash with C
+//    waits for the build and is then answered (without holding a thread:
+//    everything else stays prompt), /info answers, POST /seed for a
+//    resident seed returns at once, and a second POST /seed C waits for the
+//    build in progress and succeeds without a second build;
 //  - a fourth seed evicts the least recently used slot (not the most
-//    recently built one), and only that seed becomes unavailable.
+//    recently built one), and only that seed becomes unavailable (422);
+//  - a hash without a seed header while the most recently activated slot
+//    is rebuilt waits for that build and gets the new seed;
+//  - a hash waiting for a build that fails is a 422.
 //
 // Builds are held by the service's build hook, so every "while building"
 // check runs while the build is really in progress.
@@ -46,6 +50,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 
 using namespace testsupport;
@@ -54,9 +59,11 @@ namespace {
 
 	const char* const kKeyC = "test key 002";
 	const char* const kKeyD = "test key 003";
+	const char* const kKeyE = "test key 004";
+	const char* const kKeyF = "test key 005";
 	const long long kPromptMs = 2000;
 
-	// Lets the test hold a build until it is released.
+	// Lets the test hold a build until it is released, and fail one.
 	class BuildGate {
 	public:
 		void hook(size_t, const std::string& seedHex) {
@@ -66,6 +73,13 @@ namespace {
 			cond_.notify_all();
 			cond_.wait_for(lock, std::chrono::seconds(60), [&] { return released_ == seedHex; });
 			building_.clear();
+			if (seedHex == failing_) {
+				throw std::runtime_error("build failed on purpose");
+			}
+		}
+		void failBuildOf(const std::string& seedHex) {
+			std::lock_guard<std::mutex> lock(mutex_);
+			failing_ = seedHex;
 		}
 		bool waitBuilding(const std::string& seedHex) {
 			std::unique_lock<std::mutex> lock(mutex_);
@@ -85,6 +99,7 @@ namespace {
 		std::condition_variable cond_;
 		std::string building_;
 		std::string released_;
+		std::string failing_;
 		std::map<std::string, int> builds_;
 	};
 
@@ -105,6 +120,14 @@ namespace {
 	void expectUnknown(int port, const char* key, const std::string& what) {
 		Response res = prompt(port, hashRequest(key), what);
 		check(res.status == 422, what + ": status " + std::to_string(res.status) + ", want 422");
+	}
+
+	// Sends request now; the answer must not come while the build it waits
+	// for is held.
+	std::future<Response> waitingRequest(int port, const std::string& request, const std::string& what) {
+		auto pending = std::async(std::launch::async, [port, request] { return oneShot(port, request, 120); });
+		check(pending.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout, what + " waits for the build");
+		return pending;
 	}
 
 	std::string info(int port) {
@@ -146,9 +169,9 @@ int main() {
 	auto seedC1 = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyC), 120); });
 	check(gate.waitBuilding(c), "build of C started");
 
+	auto hashC = waitingRequest(port, hashRequest(kKeyC), "hash with C while C builds");
 	expectHash(port, kKeyA, kHashA, "hash with A while C builds");
 	expectHash(port, kKeyB, kHashB, "hash with B while C builds");
-	expectUnknown(port, kKeyC, "hash with C while C builds");
 	{
 		std::string body = info(port);
 		check(contains(body, "\"seeds\": [\"" + b + "\", \"" + a + "\"]"), "/info while C builds lists A and B only: " + body);
@@ -183,6 +206,11 @@ int main() {
 	check(c1.status == 204, "first POST /seed C: status " + std::to_string(c1.status));
 	check(c2.status == 204, "second POST /seed C: status " + std::to_string(c2.status));
 	check(gate.builds(c) == 1, "C was built " + std::to_string(gate.builds(c)) + " times, want once");
+	{
+		Response res = hashC.get();
+		check(res.status == 200 && res.body == wantC, "hash with C sent during its build: status " + std::to_string(res.status) +
+			", body " + res.body);
+	}
 
 	expectHash(port, kKeyC, wantC.c_str(), "hash with C after its build");
 	expectHash(port, kKeyA, kHashA, "hash with A after C");
@@ -200,11 +228,15 @@ int main() {
 		check(contains(body, "{\"slot\": 1, \"state\": \"building\", \"seed\": \"" + d + "\"}"),
 			"/info while D builds shows it in the slot of B: " + body);
 	}
-	expectUnknown(port, kKeyD, "hash with D while D builds");
+	auto hashD = waitingRequest(port, hashRequest(kKeyD), "hash with D while D builds");
 	expectHash(port, kKeyA, kHashA, "hash with A while D builds");
 	expectHash(port, kKeyC, wantC.c_str(), "hash with C while D builds");
 	gate.release(d);
 	check(seedD.get().status == 204, "POST /seed D");
+	{
+		Response res = hashD.get();
+		check(res.status == 200 && res.body == wantD, "hash with D sent during its build: status " + std::to_string(res.status));
+	}
 	expectHash(port, kKeyD, wantD.c_str(), "hash with D after its build");
 	expectUnknown(port, kKeyB, "hash with B after it was evicted");
 	expectHash(port, kKeyA, kHashA, "hash with A after D");
@@ -214,6 +246,46 @@ int main() {
 		check(contains(body, "\"builds\": 4,\n"), "/info counts 4 builds: " + body);
 		check(contains(body, "{\"slot\": 1, \"state\": \"ready\", \"seed\": \"" + d + "\"}"), "/info after D: " + body);
 	}
+
+	// D is the most recently activated seed, so a hash without a seed
+	// header uses it. Then use A and C, so D's slot is the least recently
+	// used, and build E into it: a hash without a seed header now waits
+	// for E and gets E.
+	{
+		Response res = prompt(port, httpPost("/hash", kInput, kBin), "hash without a seed header before E");
+		check(res.status == 200 && res.body == wantD, "hash without a seed header before E uses D: " + res.body);
+	}
+	expectHash(port, kKeyA, kHashA, "hash with A before E");
+	expectHash(port, kKeyC, wantC.c_str(), "hash with C before E");
+	auto seedE = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyE), 120); });
+	const std::string e = toHex(kKeyE);
+	check(gate.waitBuilding(e), "build of E started");
+	auto headerless = waitingRequest(port, httpPost("/hash", kInput, kBin), "hash without a seed header while E replaces D");
+	expectUnknown(port, kKeyD, "hash with D while E replaces it");
+	gate.release(e);
+	check(seedE.get().status == 204, "POST /seed E");
+	{
+		Response res = headerless.get();
+		check(res.status == 200 && res.body == referenceHash(kKeyE, kInput),
+			"hash without a seed header sent while E was built uses E: status " + std::to_string(res.status));
+	}
+
+	// A build that fails (it replaces A, now the least recently used): the
+	// POST /seed is a 500 and a hash waiting for it a 422.
+	const std::string f = toHex(kKeyF);
+	gate.failBuildOf(f);
+	auto seedF = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyF), 120); });
+	check(gate.waitBuilding(f), "build of F started");
+	auto hashF = waitingRequest(port, hashRequest(kKeyF), "hash with F while F builds");
+	gate.release(f);
+	check(seedF.get().status == 500, "POST /seed F whose build fails is a 500");
+	{
+		Response res = hashF.get();
+		check(res.status == 422, "hash waiting for the failed build of F: status " + std::to_string(res.status));
+	}
+	expectUnknown(port, kKeyA, "hash with A after F failed in its slot");
+	expectHash(port, kKeyC, wantC.c_str(), "hash with C after the failed build");
+	expectHash(port, kKeyE, referenceHash(kKeyE, kInput).c_str(), "hash with E after the failed build");
 
 	server.stop();
 	if (failures() != 0) {

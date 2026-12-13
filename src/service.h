@@ -46,6 +46,7 @@ namespace randomx {
 
 	struct ServiceWorker;
 	struct ServicePrivate;
+	struct HashJob;
 
 	class Service {
 	public:
@@ -102,6 +103,8 @@ namespace randomx {
 		// index and the seed in hex. Blocking in it holds the build.
 		void setBuildHook(std::function<void(size_t slot, const std::string& seedHex)> hook);
 	private:
+		void computeHashJob(ServiceWorker& worker, HashJob& job);
+
 		std::unique_ptr<ServicePrivate> data_;
 	};
 

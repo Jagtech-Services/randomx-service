@@ -69,7 +69,7 @@ namespace randomx {
 
 		// Called once a requested seed is resident (true), or its build
 		// failed or the service is stopping (false). Runs on the builder
-		// thread (or the thread that destroys the SeedSlots) without locks.
+		// thread (or the thread that stops the SeedSlots) without locks.
 		typedef std::function<void(bool ok)> SeedCallback;
 		// Creates the SeedCallback for a request that has to wait. Only
 		// called when the seed is not resident, under the slots lock; it must
@@ -137,8 +137,18 @@ namespace randomx {
 		// that seed is not resident (including while it is being built).
 		bool acquire(const std::string* seedHex, Pin& pin);
 		void release(const Pin& pin);
-		// Same lookup as acquire, without pinning.
-		bool isResident(const std::string* seedHex);
+		enum class Residency { Resident, Pending, Missing };
+
+		// For a hash request: Resident if its seed (seedHex, or the most
+		// recently activated seed when null) can be pinned now. If that
+		// seed is being built or queued for a build (for a null seedHex:
+		// the most recently activated slot is being rebuilt), attaches a
+		// callback from makeWaiter to that build and returns Pending: the
+		// request waits for the build without a thread, as a POST /seed
+		// for it does. Otherwise Missing.
+		Residency awaitResident(const std::string* seedHex, const WaitFactory& makeWaiter);
+		// Whether a build is running or queued.
+		bool buildPending();
 
 		// POST /seed. If the seed is resident, marks it most recently used
 		// and current and returns Resident. Otherwise attaches a callback
@@ -172,6 +182,8 @@ namespace randomx {
 		};
 
 		int findReady(const std::string& seedHex) const;
+		// The build running or queued for seedHex, if any.
+		std::shared_ptr<BuildRequest> findRequest(const std::string& seedHex) const;
 		int resolve(const std::string* seedHex) const;
 		size_t chooseVictim() const;
 		void builderMain();
