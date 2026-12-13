@@ -38,8 +38,8 @@ Returns information about the service instance, in JSON format. It answers at on
 * `builds`: the number of slot builds completed since the service started
 * `last_build_ms`: how long the last slot build took, in milliseconds
 * `queued_hashes`: the number of `/hash` and `/batch` requests waiting for a hash worker
-* `abandoned_requests`: the number of `/hash` and `/batch` requests not computed because their client had gone away (see Deadlines above)
-* `hashes`: the total number of hashes the service has calculated; always the last field
+* `abandoned_requests`: the number of `/hash` and `/batch` requests not computed, or for a `/batch` not to the end, because their client had gone away (see Deadlines above)
+* `hashes`: the total number of hashes the service has calculated, including those of a `/batch` dropped part way; always the last field
 
 #### Example
 

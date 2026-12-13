@@ -459,28 +459,31 @@ namespace randomx {
 		const auto& batch = job.batch;
 		std::vector<RandomxHash> hashes;
 		hashes.resize(batch.size());
-		bool gone = false;
+		// The hashes finished, also of a batch dropped part way: they were
+		// calculated, and count in GET /info.
+		size_t computed = batch.size();
 		{
 			PinGuard guard(data_->slots_, pin);
 			randomx_vm* vm = bindWorkerToSlot(w, job.algorithm, pin.slot, pin.generation);
 			randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
 			for (size_t i = 1; i < batch.size(); ++i) {
 				if (i % kAbandonCheckInterval == 0 && abandoned(job)) {
-					gone = true;
+					// Hashes 0 to i - 2 are done; hash i - 1 was only started.
+					computed = i - 1;
 					break;
 				}
 				randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
 			}
-			if (!gone) {
+			if (computed == batch.size()) {
 				randomx_calculate_hash_last(vm, hashes.back().data());
 			}
 		}
-		if (gone) {
+		data_->hashes_.fetch_add(computed);
+		if (computed < batch.size()) {
 			data_->abandoned_.fetch_add(1);
 			job.done = nullptr;
 			return;
 		}
-		data_->hashes_.fetch_add(hashes.size());
 		out.status = 200;
 		outputBody(*job.req, out, hashes);
 		job.done();

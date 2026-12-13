@@ -93,10 +93,12 @@ namespace {
 
 	// Queued work from clients that closed their connections is dropped,
 	// so a fresh request is answered about 1 s later instead of after all
-	// of it.
+	// of it. The hashes of a batch dropped part way still count in
+	// "hashes": they were calculated.
 	void abandonedBatches(long long batchMs) {
 		const int kAbandoned = 8;
 		long long before = counter("abandoned_requests");
+		long long hashesBefore = counter("hashes");
 		auto start = std::chrono::steady_clock::now();
 		std::vector<std::unique_ptr<RawConn>> abandoned;
 		for (int i = 0; i < kAbandoned; ++i) {
@@ -127,6 +129,19 @@ namespace {
 		check(dropped >= kAbandoned - 1 && dropped <= kAbandoned,
 			"abandoned_requests grew by " + std::to_string(dropped) + ", want " + std::to_string(kAbandoned - 1) + " or " +
 			std::to_string(kAbandoned));
+		// Besides the fresh hash: the first batch in full, or what was
+		// done of it when it was dropped at one of its checks (after every
+		// kAbandonCheckInterval = 16 inputs), so 15, 31 or 47 hashes. The
+		// later batches are dropped before they start.
+		long long batchHashes = counter("hashes") - hashesBefore - 1;
+		std::cout << "hashes calculated for the abandoned batches: " << batchHashes << std::endl;
+		if (dropped == kAbandoned) {
+			check(batchHashes > 0 && batchHashes < (long long)kBatchSize && batchHashes % 16 == 15,
+				"hashes grew by " + std::to_string(batchHashes) + " for a batch dropped part way, want 15, 31 or 47");
+		} else {
+			check(batchHashes == (long long)kBatchSize, "hashes grew by " + std::to_string(batchHashes) +
+				" for one batch computed in full");
+		}
 	}
 
 	// Clients that wait (longer than 1 s) with their connections open are
