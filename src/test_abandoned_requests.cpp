@@ -141,19 +141,23 @@ namespace {
 		check(dropped >= kAbandoned - 1 && dropped <= kAbandoned,
 			"abandoned_requests grew by " + std::to_string(dropped) + ", want " + std::to_string(kAbandoned - 1) + " or " +
 			std::to_string(kAbandoned));
-		// Besides the fresh hash: the first batch in full, or what was
-		// done of it when it was dropped at one of its checks (after every
-		// kAbandonCheckInterval = 16 inputs), so 15, 31 or 47 hashes. The
-		// later batches are dropped before they start.
+		// Besides the fresh hash: every batch that finished before it was
+		// 1 s old, in full, and what was done of the batch that was being
+		// computed when it turned 1 s old. That one is dropped at one of
+		// its checks (after every kAbandonCheckInterval = 16 inputs), with
+		// 15, 31 or 47 hashes done: the first batch where a batch takes
+		// well over a second, the one after it on a faster machine. The
+		// batches behind it are dropped before they start, and so is the
+		// one after a batch that finished when it was just over 1 s old.
 		long long batchHashes = counter("hashes") - hashesBefore - 1;
-		std::cout << "hashes calculated for the abandoned batches: " << batchHashes << std::endl;
-		if (dropped == kAbandoned) {
-			check(batchHashes > 0 && batchHashes < (long long)kBatchSize && batchHashes % 16 == 15,
-				"hashes grew by " + std::to_string(batchHashes) + " for a batch dropped part way, want 15, 31 or 47");
-		} else {
-			check(batchHashes == (long long)kBatchSize, "hashes grew by " + std::to_string(batchHashes) +
-				" for one batch computed in full");
-		}
+		long long inFull = kAbandoned - dropped;
+		long long partWay = batchHashes - inFull * (long long)kBatchSize;
+		std::cout << "hashes calculated for the abandoned batches: " << batchHashes << " (" << inFull
+			<< " batch(es) in full)" << std::endl;
+		bool counted = partWay == 15 || partWay == 31 || partWay == 47;
+		check(counted || (inFull > 0 && partWay == 0), "hashes grew by " + std::to_string(batchHashes) + " with " +
+			std::to_string(inFull) + " batch(es) computed in full: " + std::to_string(partWay) +
+			" for the batch dropped part way, want 15, 31 or 47" + (inFull > 0 ? ", or 0 if none was" : ""));
 	}
 
 	// Clients that wait (longer than 1 s) with their connections open are
