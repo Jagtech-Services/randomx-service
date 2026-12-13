@@ -3851,7 +3851,13 @@ inline void Server::serve(detail::ServerConnection *conn) {
         make_readable(conn);
         return;
       }
-      auto n = recv(conn->sock, buf, sizeof(buf), 0);
+      // No further than the turn's budget, which a short read before
+      // could otherwise overshoot by up to a buffer.
+      auto n = recv(conn->sock, buf,
+                    std::min(sizeof(buf), static_cast<size_t>(
+                                              CPPHTTPLIB_READ_MAX_PER_TURN -
+                                              read_this_turn)),
+                    0);
       if (n > 0) {
         conn->in.append(buf, static_cast<size_t>(n));
         read_this_turn += static_cast<size_t>(n);
