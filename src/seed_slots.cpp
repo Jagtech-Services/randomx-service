@@ -61,6 +61,18 @@ namespace randomx {
 			logLine(msg);
 		}
 
+		// Why the service does not start: an allocation failed with flags
+		// it must not change (or, with automatic flags, even after every
+		// fallback).
+		std::string explicitFlagsFailure(const char* what, size_t slot, bool autoFlags) {
+			std::string msg = std::string(what) + " failed for seed slot " + std::to_string(slot);
+			if (!autoFlags) {
+				msg += " with the flags given by -flags, which are used as given (only automatic flags fall back to "
+					"regular pages or light mode). Free memory, lower -seeds, or change -flags";
+			}
+			return msg;
+		}
+
 		uint64_t millisSince(std::chrono::steady_clock::time_point start) {
 			return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
 				std::chrono::steady_clock::now() - start).count();
@@ -91,18 +103,23 @@ namespace randomx {
 	}
 
 	void SeedSlots::allocate(size_t count, int flags, bool autoFlags) {
+		// Explicit flags (-flags) are used exactly as given, for every slot:
+		// an allocation that fails with them stops the service at startup.
+		// Only automatic flags fall back, from large pages to regular pages
+		// and then from full memory to light mode.
+		//
 		// Probe allocation behavior using the first slot; the same flags
 		// are then reused (without re-probing) for the remaining slots,
 		// since RandomX flags are a service-wide setting, not a per-slot
 		// one.
 		randomx_cache* probeCache = randomx_alloc_cache((randomx_flags)flags);
-		if (autoFlags && probeCache == nullptr) {
+		if (autoFlags && probeCache == nullptr && (flags & RANDOMX_FLAG_LARGE_PAGES)) {
 			std::cout << "RANDOMX_FLAG_LARGE_PAGES was not successful (randomx_cache)" << std::endl;
 			flags &= ~RANDOMX_FLAG_LARGE_PAGES;
 			probeCache = randomx_alloc_cache((randomx_flags)flags);
 		}
 		if (probeCache == nullptr) {
-			throw std::runtime_error("randomx_alloc_cache failed");
+			throw std::runtime_error(explicitFlagsFailure("randomx_alloc_cache", 0, autoFlags));
 		}
 		slots_.resize(count);
 		slots_[0].cache = probeCache;
@@ -110,18 +127,18 @@ namespace randomx {
 		if (flags & RANDOMX_FLAG_FULL_MEM) {
 			randomx_dataset* probeDataset = randomx_alloc_dataset((randomx_flags)flags);
 			if (probeDataset == nullptr) {
-				if (autoFlags) {
+				if (!autoFlags) {
+					throw std::runtime_error(explicitFlagsFailure("randomx_alloc_dataset", 0, autoFlags));
+				}
+				if (flags & RANDOMX_FLAG_LARGE_PAGES) {
 					std::cout << "RANDOMX_FLAG_LARGE_PAGES was not successful (randomx_dataset)" << std::endl;
 					flags &= ~RANDOMX_FLAG_LARGE_PAGES;
 					probeDataset = randomx_alloc_dataset((randomx_flags)flags);
-					if (probeDataset == nullptr) {
-						std::cout << "RANDOMX_FLAG_FULL_MEM was not successful" << std::endl;
-						flags &= ~RANDOMX_FLAG_FULL_MEM;
-						warnLightMode(0, 0);
-					}
 				}
-				else {
-					throw std::runtime_error("randomx_alloc_dataset failed");
+				if (probeDataset == nullptr) {
+					std::cout << "RANDOMX_FLAG_FULL_MEM was not successful" << std::endl;
+					flags &= ~RANDOMX_FLAG_FULL_MEM;
+					warnLightMode(0, 0);
 				}
 			}
 			slots_[0].dataset = probeDataset;
@@ -129,32 +146,35 @@ namespace randomx {
 		flags_ = (randomx_flags)flags;
 
 		for (size_t i = 1; i < count; ++i) {
-			// Slot 0 (the probe above) may get "lucky" and succeed with
-			// RANDOMX_FLAG_LARGE_PAGES even when the kernel's hugepage
-			// pool is nearly exhausted. A later slot's allocation can
-			// still fail under that same flag, so retry with large pages
-			// stripped (and, if the dataset alloc still fails, with
-			// full-mem stripped too) before giving up.
+			// With automatic flags, slot 0 (the probe above) may get
+			// "lucky" and succeed with RANDOMX_FLAG_LARGE_PAGES even when
+			// the kernel's hugepage pool is nearly exhausted. A later
+			// slot's allocation can still fail under that same flag, so
+			// retry with large pages stripped (and, if the dataset alloc
+			// still fails, with full-mem stripped too) before giving up.
 			randomx_flags slotFlags = flags_;
 
 			slots_[i].cache = randomx_alloc_cache(slotFlags);
-			if (slots_[i].cache == nullptr && (slotFlags & RANDOMX_FLAG_LARGE_PAGES)) {
+			if (autoFlags && slots_[i].cache == nullptr && (slotFlags & RANDOMX_FLAG_LARGE_PAGES)) {
 				std::cout << "RANDOMX_FLAG_LARGE_PAGES was not successful (randomx_cache, seed slot " << i << ")" << std::endl;
 				slotFlags = (randomx_flags)(slotFlags & ~RANDOMX_FLAG_LARGE_PAGES);
 				slots_[i].cache = randomx_alloc_cache(slotFlags);
 			}
 			if (slots_[i].cache == nullptr) {
-				throw std::runtime_error("randomx_alloc_cache failed for seed slot");
+				throw std::runtime_error(explicitFlagsFailure("randomx_alloc_cache", i, autoFlags));
 			}
 
 			if (flags_ & RANDOMX_FLAG_FULL_MEM) {
 				slots_[i].dataset = randomx_alloc_dataset(slotFlags);
-				if (slots_[i].dataset == nullptr && (slotFlags & RANDOMX_FLAG_LARGE_PAGES)) {
+				if (autoFlags && slots_[i].dataset == nullptr && (slotFlags & RANDOMX_FLAG_LARGE_PAGES)) {
 					std::cout << "RANDOMX_FLAG_LARGE_PAGES was not successful (randomx_dataset, seed slot " << i << ")" << std::endl;
 					slotFlags = (randomx_flags)(slotFlags & ~RANDOMX_FLAG_LARGE_PAGES);
 					slots_[i].dataset = randomx_alloc_dataset(slotFlags);
 				}
 				if (slots_[i].dataset == nullptr) {
+					if (!autoFlags) {
+						throw std::runtime_error(explicitFlagsFailure("randomx_alloc_dataset", i, autoFlags));
+					}
 					// Even plain-page allocation failed. The mode is
 					// service-wide (virtual machines bind either a dataset
 					// or a cache), so every slot runs cache-only from here,

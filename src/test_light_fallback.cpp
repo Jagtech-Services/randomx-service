@@ -26,11 +26,15 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-// When full-memory mode is asked for but only some seed slots get a
-// dataset, the service falls back to light mode for all slots. It must say
-// so loudly (standard error and /info "mode"), and it must give back the
-// datasets it already allocated for the earlier slots, which light mode
-// never uses (about 2 GiB each).
+// When full-memory mode is chosen automatically (no -flags) but only some
+// seed slots get a dataset, the service falls back to light mode for all
+// slots. It must say so loudly (standard error and /info "mode"), and it
+// must give back the datasets it already allocated for the earlier slots,
+// which light mode never uses (about 2 GiB each).
+//
+// Flags given explicitly (-flags) are used as given for every slot: the
+// same shortage then stops the service at startup, for slot 1 just as for
+// slot 0. It used to stop for slot 0 but fall back for slot 1 and later.
 //
 // The address space limit (RLIMIT_AS) is lowered so that the first slot's
 // dataset fits and the second one's does not. Datasets are only reserved
@@ -92,15 +96,41 @@ int main() {
 		return kSkip;
 	}
 
+	// Full memory, explicitly, without large pages: slot 0 gets a dataset,
+	// slot 1 does not, and the service does not start.
+	{
+		setrlimit(RLIMIT_AS, &low);
+		std::string error;
+		Server* strict = nullptr;
+		try {
+			strict = new Server(1, lightFlags() | RANDOMX_FLAG_FULL_MEM, 2);
+		}
+		catch (const std::exception& e) {
+			error = e.what();
+		}
+		setrlimit(RLIMIT_AS, &original);
+		std::cout << "explicit full-memory flags: " << (strict != nullptr ? "started" : "error: " + error) << std::endl;
+		check(strict == nullptr, "explicit full-memory flags: the service does not fall back to light mode");
+		check(error.find("randomx_alloc_dataset failed for seed slot 1") != std::string::npos &&
+			error.find("-flags") != std::string::npos, "the error names the slot and -flags: " + error);
+		if (strict != nullptr && !strict->service().fullMemory()) {
+			check(false, "explicit full-memory flags ended in light mode");
+		}
+		delete strict;
+		uint64_t now = addressSpace();
+		check(now < before + datasetBytes / 2, "the failed start released its memory: address space grew by " +
+			std::to_string((now - before) / MiB) + " MiB");
+	}
+
 	FILE* log = tmpfile();
 	int savedStderr = dup(2);
 	fflush(stderr);
 	dup2(fileno(log), 2);
 	setrlimit(RLIMIT_AS, &low);
 
-	// Full memory, explicitly, without large pages: slot 0 gets a dataset,
-	// slot 1 does not.
-	Server* server = new Server(1, lightFlags() | RANDOMX_FLAG_FULL_MEM, 2);
+	// Automatic flags (full memory, large pages if available): slot 0 gets
+	// a dataset, slot 1 does not, and the service falls back.
+	Server* server = new Server(1, randomx::Service::getAutoFlags(), 2);
 
 	setrlimit(RLIMIT_AS, &original);
 	fflush(stderr);

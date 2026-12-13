@@ -107,7 +107,9 @@ namespace randomx {
 		// Allocates every slot's cache (and dataset in full-memory mode).
 		// flags are the effective RandomX flags (without RANDOMX_FLAG_V2);
 		// autoFlags allows falling back from large pages and from full memory
-		// when an allocation fails. buildThreads threads initialize a dataset.
+		// when an allocation fails. Without it (explicit -flags) the flags are
+		// used as given for every slot, and a failed allocation throws.
+		// buildThreads threads initialize a dataset.
 		SeedSlots(size_t slots, int flags, bool autoFlags, size_t buildThreads);
 		// Stops the builder: a build in progress finishes, queued requests
 		// are answered with false.
