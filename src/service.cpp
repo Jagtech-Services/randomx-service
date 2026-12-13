@@ -39,10 +39,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <array>
 #include <sstream>
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 
 namespace randomx {
 
 #define SERVICE_MAX_BATCH_SIZE (256u)
+#define SERVICE_MAX_SEED_SIZE (60u)
 #define HEADER_ACCEPT "Accept"
 #define HEADER_CONTENT "Content-Type"
 #define HEADER_RANDOMX_SEED "RandomX-Seed"
@@ -60,22 +63,30 @@ namespace randomx {
 		return data_->server_.listen(hostname, port);
 	}
 
-	Service::~Service() {
+	void Service::stop() {
+		data_->server_.stop();
+	}
 
+	Service::~Service() {
+		// Answer what is still waiting while the server object still
+		// exists: /seed requests waiting for a build (with an error), then
+		// the queued hashes. Any connection left is closed by the server.
+		data_->slots_.stop();
+		data_->pool_.reset();
 	}
 
 	randomx_vm* Service::createMachine(int algorithm) const {
-		int flags = data_->flags_;
+		int flags = data_->slots_.flags();
 		if (algorithm == AlgorithmRx2) {
 			flags |= RANDOMX_FLAG_V2;
 		}
-		auto* machine = randomx_create_vm((randomx_flags)flags, data_->slots_[0].cache, data_->slots_[0].dataset);
+		auto* machine = randomx_create_vm((randomx_flags)flags, data_->slots_.cache(0), data_->slots_.dataset(0));
 		if (machine == nullptr && (flags & RANDOMX_FLAG_LARGE_PAGES)) {
 			// The scratchpad could not be placed in large pages (the pool
 			// is typically sized for the datasets only). Fall back to
 			// regular pages for this machine instead of refusing to start.
 			flags &= ~RANDOMX_FLAG_LARGE_PAGES;
-			machine = randomx_create_vm((randomx_flags)flags, data_->slots_[0].cache, data_->slots_[0].dataset);
+			machine = randomx_create_vm((randomx_flags)flags, data_->slots_.cache(0), data_->slots_.dataset(0));
 		}
 		if (machine == nullptr) {
 			throw std::runtime_error("randomx_create_vm failed");
@@ -107,37 +118,20 @@ namespace randomx {
 		}
 	}
 
-	void Service::reinitDataset(size_t slot) {
-		auto& s = data_->slots_[slot];
-		if (data_->flags_ & RANDOMX_FLAG_FULL_MEM) {
-			uint32_t datasetItemCount = randomx_dataset_item_count();
-			auto threads = data_->threads_;
-			if (threads > 1) {
-				auto perThread = datasetItemCount / threads;
-				auto remainder = datasetItemCount % threads;
-				std::vector<std::thread> workers;
-				uint32_t startItem = 0;
-				for (int i = 0; i < threads; ++i) {
-					auto count = perThread + (i == threads - 1 ? remainder : 0);
-					workers.push_back(std::thread(&randomx_init_dataset, s.dataset, s.cache, startItem, count));
-					startItem += count;
-				}
-				for (unsigned i = 0; i < workers.size(); ++i) {
-					workers[i].join();
-				}
-			}
-			else {
-				randomx_init_dataset(s.dataset, s.cache, 0, datasetItemCount);
-			}
-		}
-	}
-
 	void Service::setOrigin(const std::string& origin) {
 		data_->origin_ = origin;
 	}
 
 	int Service::getFlags() const {
-		return data_->flags_;
+		return data_->slots_.flags();
+	}
+
+	bool Service::fullMemory() const {
+		return data_->slots_.fullMemory();
+	}
+
+	void Service::setBuildHook(std::function<void(size_t, const std::string&)> hook) {
+		data_->slots_.setBuildHook(hook);
 	}
 
 	bool Service::allowCors(const char* method, const httplib::Request& req, httplib::Response& res) {
@@ -247,108 +241,18 @@ namespace randomx {
 		return true;
 	}
 
-	bool Service::checkSeed(const httplib::Request& req) {
-		uint64_t generation;
-		return resolveSlotForRequest(req, generation) >= 0;
-	}
-
-	// touchSeed / reinitSlot implement the actual multi-seed-slot logic.
-	//
-	// Eviction policy: Least Recently Used (LRU) across the N configured
-	// slots, tracked via a simple monotonic logical clock (lruClock_) that
-	// is bumped every time a slot is matched/activated. An empty
-	// (never-yet-initialized) slot is always preferred over evicting an
-	// already-primed one, so the first N distinct seeds fill all slots
-	// without evicting each other; only the (N+1)th distinct seed causes a
-	// real eviction. This is the standard, simplest-to-reason-about policy
-	// for a small, fixed number of slots and matches the "2 slots enables a
-	// clean old/new handoff, 3 avoids edge-case thrashing" rationale this
-	// feature was built for.
-	bool Service::touchSeed(const void* seed, size_t seedSize, size_t& victimSlot) {
-		std::string seedHex = bin2hex((const char*)seed, seedSize);
-		std::lock_guard<std::mutex> lock(data_->slotsMutex_);
-		for (size_t i = 0; i < data_->slots_.size(); ++i) {
-			auto& slot = data_->slots_[i];
-			if (slot.initialized && slot.seedHex == seedHex) {
-				// Fast path: seed is already resident in its own slot.
-				// No reinit needed -- this is the entire point of the
-				// feature: switching between already-primed seeds must not
-				// trigger an expensive full reseed.
-				slot.lastUsed = ++data_->lruClock_;
-				data_->currentSlot_ = i;
-				data_->initialized_ = true;
-				return false;
-			}
+	// The RandomX-Seed header of a /hash or /batch request, lowercased, if
+	// there is one. Without it the request uses the most recently activated
+	// seed.
+	static bool readSeedHeader(const httplib::Request& req, std::string& seedHex) {
+		if (!req.has_header(HEADER_RANDOMX_SEED)) {
+			return false;
 		}
-
-		// Not resident anywhere: pick an eviction victim. Prefer an empty
-		// slot; otherwise evict whichever initialized slot has the smallest
-		// lastUsed value (the LRU one).
-		size_t victim = 0;
-		bool foundEmpty = false;
-		uint64_t oldest = UINT64_MAX;
-		for (size_t i = 0; i < data_->slots_.size(); ++i) {
-			if (!data_->slots_[i].initialized) {
-				victim = i;
-				foundEmpty = true;
-				break;
-			}
-			if (data_->slots_[i].lastUsed < oldest) {
-				oldest = data_->slots_[i].lastUsed;
-				victim = i;
-			}
+		seedHex = req.get_header_value(HEADER_RANDOMX_SEED);
+		for (char& c : seedHex) {
+			c = (char)std::tolower((unsigned char)c);
 		}
-		(void)foundEmpty;
-		// Mark the victim invalid immediately so no other request can be
-		// routed to (or believe it matches) this slot while the caller
-		// performs the actual (expensive, lock-free) reinit work below.
-		data_->slots_[victim].initialized = false;
-		victimSlot = victim;
 		return true;
-	}
-
-	void Service::reinitSlot(size_t slot, const void* seed, size_t seedSize) {
-		auto& s = data_->slots_[slot];
-		randomx_init_cache(s.cache, seed, seedSize);
-		reinitDataset(slot);
-		std::string seedHex = bin2hex((const char*)seed, seedSize);
-		{
-			std::lock_guard<std::mutex> lock(data_->slotsMutex_);
-			s.seedHex = seedHex;
-			s.initialized = true;
-			s.lastUsed = ++data_->lruClock_;
-			++s.generation;
-			data_->currentSlot_ = slot;
-			data_->initialized_ = true;
-		}
-	}
-
-	int Service::resolveSlotForRequest(const httplib::Request& req, uint64_t& generation) {
-		std::lock_guard<std::mutex> lock(data_->slotsMutex_);
-		if (req.has_header(HEADER_RANDOMX_SEED)) {
-			auto seed = req.get_header_value(HEADER_RANDOMX_SEED);
-			for (char& c : seed) {
-				c = (char)std::tolower((unsigned char)c);
-			}
-			for (size_t i = 0; i < data_->slots_.size(); ++i) {
-				auto& slot = data_->slots_[i];
-				if (slot.initialized && slot.seedHex == seed) {
-					slot.lastUsed = ++data_->lruClock_;
-					generation = slot.generation;
-					return (int)i;
-				}
-			}
-			return -1;
-		}
-		// No RandomX-Seed header: fall back to whichever slot was most
-		// recently activated, matching the pre-multi-slot behavior where
-		// there was only ever one seed to fall back to.
-		auto& current = data_->slots_[data_->currentSlot_];
-		if (current.initialized) {
-			generation = current.generation;
-			return (int)data_->currentSlot_;
-		}
-		return -1;
 	}
 
 	randomx_vm* Service::bindWorkerToSlot(ServiceWorker& worker, int algorithm, int slot, uint64_t generation) const {
@@ -356,11 +260,10 @@ namespace randomx {
 		if (worker.vmSlot_[algorithm] == slot && worker.vmGeneration_[algorithm] == generation) {
 			return vm;
 		}
-		auto& s = data_->slots_[slot];
-		if (data_->flags_ & RANDOMX_FLAG_FULL_MEM) {
-			randomx_vm_set_dataset(vm, s.dataset);
+		if (data_->slots_.fullMemory()) {
+			randomx_vm_set_dataset(vm, data_->slots_.dataset(slot));
 		} else {
-			randomx_vm_set_cache(vm, s.cache);
+			randomx_vm_set_cache(vm, data_->slots_.cache(slot));
 		}
 		worker.vmSlot_[algorithm] = slot;
 		worker.vmGeneration_[algorithm] = generation;
@@ -386,15 +289,21 @@ namespace randomx {
 	}
 
 	void Service::enableLog() {
-		data_->server_.set_logger([](ServiceWorker& w, const httplib::Request& req, const httplib::Response& res) {
-			std::cout << "W" << w.id_ << " " << req.remote_addr << " \"" << req.method << " " << req.path << "\"" << " " << res.status << " " << res.body.size() << " ";
+		data_->server_.set_logger([](const httplib::Request& req, const httplib::Response& res) {
+			// Responses are written by several I/O threads: build the line
+			// first and write it in one go.
+			std::ostringstream line;
+			line << req.remote_addr << " \"" << req.method << " " << req.path << "\"" << " " << res.status << " " << res.body.size() << " ";
 			if (req.has_header(HEADER_REFERER)) {
-				std::cout << "\"" << req.get_header_value(HEADER_REFERER) << "\"";
+				line << "\"" << req.get_header_value(HEADER_REFERER) << "\"";
 			}
 			else {
-				std::cout << "\"-\"";
+				line << "\"-\"";
 			}
-			std::cout << std::endl;
+			line << "\n";
+			static std::mutex logMutex;
+			std::lock_guard<std::mutex> lock(logMutex);
+			std::cout << line.str() << std::flush;
 		});
 	}
 
@@ -446,11 +355,42 @@ namespace randomx {
 		}
 	}
 
+	// A /hash or /batch request waiting for (or running on) a hash worker.
+	// The request and response belong to the deferred exchange, which
+	// stays alive until done() has been called or dropped.
+	struct HashJob {
+		const httplib::Request* req = nullptr;
+		httplib::Response* res = nullptr;
+		std::function<void()> done;
+		int algorithm = 0;
+		bool hasSeed = false;
+		std::string seedHex;
+		std::vector<char> input;
+		std::vector<std::vector<char>> batch;
+	};
+
+	// Holds a pin on a slot for the duration of one computation.
+	class PinGuard {
+	public:
+		PinGuard(SeedSlots& slots, const SeedSlots::Pin& pin) : slots_(slots), pin_(pin) {}
+		~PinGuard() { slots_.release(pin_); }
+		PinGuard(const PinGuard&) = delete;
+		PinGuard& operator=(const PinGuard&) = delete;
+	private:
+		SeedSlots& slots_;
+		SeedSlots::Pin pin_;
+	};
+
 	Service::Service(size_t threads, int flags, size_t seedSlots, int defaultAlgorithm) :
-		data_(new ServicePrivate(*this, threads, flags, seedSlots == 0 ? ServicePrivate::DefaultSeedSlots : seedSlots,
+		data_(new ServicePrivate(threads == 0 ? 1 : threads, flags, seedSlots == 0 ? ServicePrivate::DefaultSeedSlots : seedSlots,
 			defaultAlgorithm == AlgorithmRx2 ? AlgorithmRx2 : AlgorithmRx0))
 	{
-		auto options = [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
+		// Every worker's virtual machines are created here, before the
+		// service listens: a failure stops the service at startup.
+		data_->pool_.reset(new ThreadPool(*this, data_->threads_));
+		data_->slots_.start();
+
+		auto options = [this](const httplib::Request& req, httplib::Response& res) {
 			if (!allowCors("POST", req, res)) {
 				res.status = 403;
 			}
@@ -459,9 +399,38 @@ namespace randomx {
 			}
 		};
 
+		// Validation that does not need a hash worker happens on the I/O
+		// thread, so a request that cannot be served (no seed yet, unknown
+		// seed or algorithm, bad body) never waits behind queued hashes.
+		auto startHash = [this](const httplib::Request& req, httplib::Response& res) -> bool {
+			allowCors("POST", req, res);
+			if (!data_->slots_.initialized()) {
+				res.status = 403;
+				return false;
+			}
+			return true;
+		};
+		auto prepareHash = [this](const httplib::Request& req, httplib::Response& res, HashJob& job) -> bool {
+			job.algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
+			if (job.algorithm < 0) {
+				return false;
+			}
+			job.hasSeed = readSeedHeader(req, job.seedHex);
+			// The seed is checked again when the job runs: its slot may be
+			// evicted in between.
+			if (!data_->slots_.isResident(job.hasSeed ? &job.seedHex : nullptr)) {
+				res.status = 422;
+				return false;
+			}
+			job.req = &req;
+			job.res = &res;
+			return true;
+		};
+
 		data_->server_
-			.Get("/info", [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
+			.Get("/info", [this](const httplib::Request& req, httplib::Response& res) {
 				allowCors("GET", req, res);
+				SeedSlots::Snapshot snap = data_->slots_.snapshot();
 				std::stringstream info;
 				info << "{\n";
 				info << "	\"randomx_service\": \"v" RANDOMX_SERVICE_VERSION "\",\n";
@@ -472,115 +441,121 @@ namespace randomx {
 				info << "	\"algorithm\": \"" << algorithmName(data_->defaultAlgorithm_) << "\",\n";
 				info << "	\"algorithms\": [\"rx/0\", \"rx/2\"],\n";
 				info << "	\"threads\": " << data_->threads_ << ",\n";
+				// Backward-compatible: "seed" keeps reporting a single hex
+				// string (the most-recently-activated slot's seed) or null,
+				// exactly like the pre-multi-slot wire format. A slot being
+				// rebuilt right now is reported as null.
 				info << "	\"seed\": ";
-				{
-					// Slot state is written by /seed on other workers.
-					std::lock_guard<std::mutex> lock(data_->slotsMutex_);
-					// Backward-compatible: "seed" keeps reporting a single
-					// hex string (the most-recently-activated slot's seed)
-					// or null, exactly like the pre-multi-slot wire format.
-					// A slot being reseeded right now is reported as null.
-					const auto& current = data_->slots_[data_->currentSlot_];
-					if (current.initialized) {
-						info << "\"" << current.seedHex << "\"";
+				if (snap.hasCurrent) {
+					info << "\"" << snap.currentSeed << "\"";
+				}
+				else {
+					info << "null";
+				}
+				// Every seed that can be hashed with right now, most
+				// recently used first.
+				info << ",\n	\"seeds\": [";
+				for (size_t i = 0; i < snap.seeds.size(); ++i) {
+					if (i > 0) {
+						info << ", ";
 					}
-					else {
-						info << "null";
-					}
-					// Every currently-primed seed across all slots, in
-					// most-recently-used-first order.
-					info << ",\n	\"seeds\": [";
-					std::vector<size_t> order;
-					for (size_t i = 0; i < data_->slots_.size(); ++i) {
-						if (data_->slots_[i].initialized) {
-							order.push_back(i);
-						}
-					}
-					std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-						return data_->slots_[a].lastUsed > data_->slots_[b].lastUsed;
-					});
-					for (size_t i = 0; i < order.size(); ++i) {
-						if (i > 0) {
-							info << ", ";
-						}
-						info << "\"" << data_->slots_[order[i]].seedHex << "\"";
-					}
+					info << "\"" << snap.seeds[i] << "\"";
 				}
 				info << "],\n";
-				info << "	\"seed_slots\": " << data_->slots_.size() << ",\n";
+				info << "	\"seed_slots\": " << snap.slots.size() << ",\n";
 				info << "	\"hashes\": " << data_->hashes_.load() << "\n";
 				info << "}\n";
 				res.set_content(info.str(), "application/json");
 			})
-			.Post("/seed", [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
+			.Post("/seed", [this](const httplib::Request& req, httplib::Response& res) {
 				allowCors("POST", req, res);
 				std::vector<char> body;
 				if (!readRequestBody(req, res, body)) {
 					return;
 				}
-				if (body.size() > 60) {
+				if (body.size() > SERVICE_MAX_SEED_SIZE) {
 					res.status = 413;
 					return;
 				}
-				w.pool_.reseed(w, body.data(), body.size());
-				res.status = 204;
+				httplib::Response* out = &res;
+				// A seed that is not resident is built by the slot builder;
+				// this request is answered when that build is done (or
+				// joins a build of the same seed already queued or
+				// running). No thread waits for it.
+				auto result = data_->slots_.seed(std::string(body.data(), body.size()), [out]() -> SeedSlots::SeedCallback {
+					std::function<void()> done = out->defer();
+					return [out, done](bool ok) {
+						out->status = ok ? 204 : 500;
+						done();
+					};
+				});
+				if (result == SeedSlots::SeedResult::Resident) {
+					res.status = 204;
+				}
 			})
-			.Post("/hash", [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
-				allowCors("POST", req, res);
-				if (!data_->initialized_) {
-					res.status = 403;
+			.Post("/hash", [this, startHash, prepareHash](const httplib::Request& req, httplib::Response& res) {
+				if (!startHash(req, res)) {
 					return;
 				}
-				std::vector<char> body;
-				if (!readRequestBody(req, res, body)) {
+				std::shared_ptr<HashJob> job = std::make_shared<HashJob>();
+				if (!readRequestBody(req, res, job->input) || !prepareHash(req, res, *job)) {
 					return;
 				}
-				int algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
-				if (algorithm < 0) {
-					return;
-				}
-				uint64_t generation = 0;
-				int slot = resolveSlotForRequest(req, generation);
-				if (slot < 0) {
-					res.status = 422;
-					return;
-				}
-				randomx_vm* vm = bindWorkerToSlot(w, algorithm, slot, generation);
-				RandomxHash hash;
-				randomx_calculate_hash(vm, body.data(), body.size(), hash.data());
-				data_->hashes_.fetch_add(1);
-				outputBody(req, res, hash);
+				job->done = res.defer();
+				data_->pool_->submit([this, job](ServiceWorker& w) {
+					httplib::Response& out = *job->res;
+					SeedSlots::Pin pin;
+					if (!data_->slots_.acquire(job->hasSeed ? &job->seedHex : nullptr, pin)) {
+						out.status = 422;
+						job->done();
+						return;
+					}
+					RandomxHash hash;
+					{
+						PinGuard guard(data_->slots_, pin);
+						randomx_vm* vm = bindWorkerToSlot(w, job->algorithm, pin.slot, pin.generation);
+						randomx_calculate_hash(vm, job->input.data(), job->input.size(), hash.data());
+					}
+					data_->hashes_.fetch_add(1);
+					out.status = 200;
+					outputBody(*job->req, out, hash);
+					job->done();
+				});
 			})
-			.Post("/batch", [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
-				allowCors("POST", req, res);
-				if (!data_->initialized_) {
-					res.status = 403;
+			.Post("/batch", [this, startHash, prepareHash](const httplib::Request& req, httplib::Response& res) {
+				if (!startHash(req, res)) {
 					return;
 				}
-				std::vector<std::vector<char>> batch;
-				if (!readRequestBatch(req, res, batch)) {
+				std::shared_ptr<HashJob> job = std::make_shared<HashJob>();
+				if (!readRequestBatch(req, res, job->batch) || !prepareHash(req, res, *job)) {
 					return;
 				}
-				int algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
-				if (algorithm < 0) {
-					return;
-				}
-				uint64_t generation = 0;
-				int slot = resolveSlotForRequest(req, generation);
-				if (slot < 0) {
-					res.status = 422;
-					return;
-				}
-				randomx_vm* vm = bindWorkerToSlot(w, algorithm, slot, generation);
-				std::vector<RandomxHash> hashes;
-				hashes.resize(batch.size());
-				randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
-				for (size_t i = 1; i < batch.size(); ++i) {
-					randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
-				}
-				randomx_calculate_hash_last(vm, hashes.back().data());
-				data_->hashes_.fetch_add(hashes.size());
-				outputBody(req, res, hashes);
+				job->done = res.defer();
+				data_->pool_->submit([this, job](ServiceWorker& w) {
+					httplib::Response& out = *job->res;
+					const auto& batch = job->batch;
+					SeedSlots::Pin pin;
+					if (!data_->slots_.acquire(job->hasSeed ? &job->seedHex : nullptr, pin)) {
+						out.status = 422;
+						job->done();
+						return;
+					}
+					std::vector<RandomxHash> hashes;
+					hashes.resize(batch.size());
+					{
+						PinGuard guard(data_->slots_, pin);
+						randomx_vm* vm = bindWorkerToSlot(w, job->algorithm, pin.slot, pin.generation);
+						randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
+						for (size_t i = 1; i < batch.size(); ++i) {
+							randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
+						}
+						randomx_calculate_hash_last(vm, hashes.back().data());
+					}
+					data_->hashes_.fetch_add(hashes.size());
+					out.status = 200;
+					outputBody(*job->req, out, hashes);
+					job->done();
+				});
 			})
 			.Options("/seed", options)
 			.Options("/hash", options)

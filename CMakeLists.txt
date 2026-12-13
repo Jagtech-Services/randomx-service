@@ -37,35 +37,35 @@ if(NOT Threads_FOUND AND UNIX AND NOT APPLE)
   find_package(Threads)
 endif()
 
-add_executable(${PROJECT_NAME}
-src/main.cpp 
+# The service itself, shared by the binary and the tests so the tests
+# exercise the real production code through the real HTTP server.
+add_library(randomx-service-core STATIC
 src/service.cpp
 src/service_worker.cpp
-src/thread_pool.cpp)
+src/thread_pool.cpp
+src/seed_slots.cpp)
+set_property(TARGET randomx-service-core PROPERTY CXX_STANDARD 11)
+target_link_libraries(randomx-service-core
+  PUBLIC randomx
+  PUBLIC ${CMAKE_THREAD_LIBS_INIT})
+
+add_executable(${PROJECT_NAME}
+src/main.cpp)
 
 set_property(TARGET randomx-service PROPERTY CXX_STANDARD 11)
 
 target_link_libraries(${PROJECT_NAME}
-  PRIVATE randomx
-  PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+  PRIVATE randomx-service-core)
 
-# Regression test for the ThreadPool::reseed() mutual-deadlock incident.
-# Shares the same service/thread-pool/worker sources as the main binary
-# (minus main.cpp) so it exercises the real production code path through
-# the real HTTP server, not a mock.
 enable_testing()
 
+# Regression test for the ThreadPool::reseed() mutual-deadlock incident:
+# concurrent /seed requests for distinct new seeds must all complete.
 add_executable(randomx-service-reseed-test
-src/test_reseed_deadlock.cpp
-src/service.cpp
-src/service_worker.cpp
-src/thread_pool.cpp)
-
+src/test_reseed_deadlock.cpp)
 set_property(TARGET randomx-service-reseed-test PROPERTY CXX_STANDARD 11)
-
 target_link_libraries(randomx-service-reseed-test
-  PRIVATE randomx
-  PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+  PRIVATE randomx-service-core)
 
 add_test(NAME reseed_deadlock_regression COMMAND randomx-service-reseed-test)
 # The test enforces its own ~30s hard watchdog internally; give ctest a
@@ -75,13 +75,9 @@ set_tests_properties(reseed_deadlock_regression PROPERTIES TIMEOUT 45)
 # RandomX v1 (rx/0) and v2 (rx/2) reference vectors through the real HTTP
 # server, including variant selection and in-place reseeds.
 add_executable(randomx-service-algorithms-test
-src/test_algorithms.cpp
-src/service.cpp
-src/service_worker.cpp
-src/thread_pool.cpp)
+src/test_algorithms.cpp)
 set_property(TARGET randomx-service-algorithms-test PROPERTY CXX_STANDARD 11)
 target_link_libraries(randomx-service-algorithms-test
-  PRIVATE randomx
-  PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+  PRIVATE randomx-service-core)
 add_test(NAME algorithm_reference_vectors COMMAND randomx-service-algorithms-test)
 set_tests_properties(algorithm_reference_vectors PROPERTIES TIMEOUT 300)

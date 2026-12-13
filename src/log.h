@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2020, tevador <tevador@gmail.com>
+Copyright (c) 2026, Jagtech Services
 
 All rights reserved.
 
@@ -28,17 +28,30 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
-#include <functional>
+#include <chrono>
+#include <ctime>
+#include <iostream>
+#include <mutex>
+#include <string>
 
-namespace httplib {
+namespace randomx {
 
-    template<class W>
-    class TaskQueue {
-    public:
-        TaskQueue() {}
-        virtual ~TaskQueue() {}
-        virtual void enqueue(std::function<void(W&)> fn) = 0;
-        virtual void shutdown() = 0;
-    };
+	// Writes one timestamped (UTC) line to stderr. Lines from different
+	// threads never interleave.
+	inline void logLine(const std::string& message) {
+		static std::mutex mutex;
+		std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+		std::tm tm;
+#ifdef _WIN32
+		gmtime_s(&tm, &now);
+#else
+		gmtime_r(&now, &tm);
+#endif
+		char stamp[32];
+		std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
+		std::string line = std::string(stamp) + " " + message + "\n";
+		std::lock_guard<std::mutex> lock(mutex);
+		std::cerr << line << std::flush;
+	}
 
 }

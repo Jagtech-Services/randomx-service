@@ -28,58 +28,53 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
-#include "task_queue.h"
-#include <vector>
-#include <list>
-#include <memory>
-#include <thread>
-#include <mutex>
 #include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace randomx {
 
 	class Service;
-	class ServiceWorker;
+	struct ServiceWorker;
 
-	class ThreadPool : public httplib::TaskQueue<ServiceWorker> {
+	// The hash pool: -threads workers, each with its own virtual machines.
+	// /hash and /batch requests are queued here (first in, first out) by
+	// the HTTP I/O threads; a worker takes one, computes it and hands the
+	// response back. Connections are never tied to a worker, so the number
+	// of open (keep-alive) connections does not depend on -threads.
+	class ThreadPool {
 	public:
-		ThreadPool(Service& server, size_t n);
+		typedef std::function<void(ServiceWorker&)> Job;
+
+		// Creates every worker's virtual machines first, so a failure
+		// throws before any thread is started.
+		ThreadPool(const Service& svc, size_t workers);
+		// Runs the jobs still queued, then joins the workers.
+		~ThreadPool();
 
 		ThreadPool(const ThreadPool&) = delete;
-		virtual ~ThreadPool();
+		ThreadPool& operator=(const ThreadPool&) = delete;
 
-		virtual void enqueue(std::function<void(ServiceWorker&)> fn) override;
+		void submit(Job job);
+		void shutdown();
 
-		void reseed(ServiceWorker& self, const void* seed, size_t length);
-
-		virtual void shutdown() override;
-
-		const Service& getService() {
-			return svc_;
-		}
+		size_t size() const { return workers_.size(); }
+		// Jobs waiting for a worker.
+		size_t queued();
 
 	private:
-		friend struct ServiceWorker;
+		void run(ServiceWorker& worker);
 
-		Service& svc_;
-		std::vector<std::shared_ptr<std::thread>> threads_;
-		std::vector<std::shared_ptr<ServiceWorker>> workers_;
-		std::list<std::function<void(ServiceWorker&)>> jobs_;
-
+		std::vector<std::unique_ptr<ServiceWorker>> workers_;
+		std::vector<std::thread> threads_;
+		std::deque<Job> jobs_;
 		bool shutdown_;
-		bool reseeding_;
-
-		std::condition_variable cond_;
 		std::mutex mutex_;
-
-		// Single-flight guard for the "decide whether a real reseed is
-		// needed, drain siblings idle, reinit the victim slot" sequence
-		// in reseed(). Deliberately a *separate* mutex from mutex_ (which
-		// only ever guards jobs_/reseeding_/shutdown_ for brief,
-		// non-blocking critical sections) -- see the long comment in
-		// reseed() for why this one has to be held across a
-		// potentially-blocking wait and why that's still deadlock-free.
-		std::mutex reseedMutex_;
+		std::condition_variable cond_;
 	};
 
 }
