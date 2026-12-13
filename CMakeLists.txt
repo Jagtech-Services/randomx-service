@@ -111,12 +111,13 @@ set_tests_properties(algorithm_reference_vectors PROPERTIES TIMEOUT 300)
 # Connection and slot behaviour through the real HTTP server (POSIX: the
 # tests use raw sockets).
 if(UNIX)
-  foreach(test_name reseed_keepalive many_connections slot_builds http_hardening fd_exhaustion)
+  foreach(test_name reseed_keepalive many_connections slot_builds http_hardening fd_exhaustion light_fallback)
     add_executable(randomx-service-test-${test_name} src/test_${test_name}.cpp)
     set_property(TARGET randomx-service-test-${test_name} PROPERTY CXX_STANDARD 11)
     target_link_libraries(randomx-service-test-${test_name}
       PRIVATE randomx-service-core)
     add_test(NAME ${test_name} COMMAND randomx-service-test-${test_name})
-    set_tests_properties(${test_name} PROPERTIES TIMEOUT 300)
+    # 77: skipped (light_fallback under a sanitizer).
+    set_tests_properties(${test_name} PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
   endforeach()
 endif()

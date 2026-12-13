@@ -44,6 +44,23 @@ namespace randomx {
 			return seedHex.empty() ? std::string("(empty)") : seedHex;
 		}
 
+		// Light mode keeps working but hashes several times slower than
+		// full-memory mode, so a fallback must not go unnoticed: it is
+		// logged to standard error, besides the stdout line above, and
+		// reported as "mode" in /info.
+		void warnLightMode(size_t slot, size_t released) {
+			uint64_t datasetMiB = ((uint64_t)randomx_dataset_item_count() * RANDOMX_DATASET_ITEM_SIZE) >> 20;
+			std::string msg = "WARNING: full-memory mode is not available: could not allocate a " +
+				std::to_string(datasetMiB) + " MiB dataset for seed slot " + std::to_string(slot) + ".";
+			if (released > 0) {
+				msg += " The " + std::to_string(released) + " dataset(s) already allocated for earlier slots were released.";
+			}
+			msg += " The service runs in LIGHT mode (cache only): every hash is several times slower. Free memory "
+				"(each slot needs its own dataset), lower -seeds, or choose light mode explicitly with -flags "
+				"without RANDOMX_FLAG_FULL_MEM (4).";
+			logLine(msg);
+		}
+
 		uint64_t millisSince(std::chrono::steady_clock::time_point start) {
 			return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
 				std::chrono::steady_clock::now() - start).count();
@@ -100,6 +117,7 @@ namespace randomx {
 					if (probeDataset == nullptr) {
 						std::cout << "RANDOMX_FLAG_FULL_MEM was not successful" << std::endl;
 						flags &= ~RANDOMX_FLAG_FULL_MEM;
+						warnLightMode(0, 0);
 					}
 				}
 				else {
@@ -139,9 +157,20 @@ namespace randomx {
 				if (slots_[i].dataset == nullptr) {
 					// Even plain-page allocation failed. The mode is
 					// service-wide (virtual machines bind either a dataset
-					// or a cache), so every slot runs cache-only from here.
+					// or a cache), so every slot runs cache-only from here,
+					// and the datasets of the earlier slots would never be
+					// used: give their memory back.
 					std::cout << "RANDOMX_FLAG_FULL_MEM was not successful for seed slot " << i << std::endl;
 					flags_ = (randomx_flags)(flags_ & ~RANDOMX_FLAG_FULL_MEM);
+					size_t released = 0;
+					for (size_t j = 0; j < i; ++j) {
+						if (slots_[j].dataset != nullptr) {
+							randomx_release_dataset(slots_[j].dataset);
+							slots_[j].dataset = nullptr;
+							++released;
+						}
+					}
+					warnLightMode(i, released);
 				}
 			}
 		}

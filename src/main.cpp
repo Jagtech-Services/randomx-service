@@ -80,8 +80,11 @@ int main(int argc, char** argv) {
 	try {
 		std::cout << "Initializing service..." << std::endl;
 		randomx::Service svc(threads, flags, (size_t)seeds, algorithm);
+		std::cout << "Build: " << randomx::Service::buildId() << ", RandomX " << randomx::Service::randomxVersion() << std::endl;
 		std::cout << "Threads: " << threads << ", Flags: " << svc.getFlags() << ", Seed slots: " << seeds
 			<< ", Default algorithm: " << randomx::Service::algorithmName(algorithm) << std::endl;
+		std::cout << "Mode: " << (svc.fullMemory() ? "full-memory (a dataset per seed slot)"
+			: "LIGHT (cache only, every hash is several times slower)") << std::endl;
 		if (!origin.empty()) {
 			std::cout << "Setting origin to " << origin << std::endl;
 			svc.setOrigin(origin);
