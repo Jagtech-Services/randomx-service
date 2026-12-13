@@ -143,6 +143,23 @@ namespace {
 		return line;
 	}
 
+	// The number of open descriptors once it has not changed for 200 ms:
+	// a connection the service is still closing would otherwise be counted
+	// now and freed later, letting the service accept once more and run
+	// into the limit a second time.
+	int stableDescriptors() {
+		int last = openDescriptors();
+		int same = 0;
+		auto start = std::chrono::steady_clock::now();
+		while (same < 4 && millisSince(start) < 5000) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			int now = openDescriptors();
+			same = now == last ? same + 1 : 0;
+			last = now;
+		}
+		return last;
+	}
+
 	int countLines(const std::string& text, const std::string& needle) {
 		int n = 0;
 		for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + 1)) {
@@ -165,7 +182,10 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 	int port = server.port();
-	check(oneShot(port, seedRequest(kKeyA)).status == 204, "POST /seed A");
+	// Connection: close, so the service closes this connection itself
+	// right after answering.
+	check(oneShot(port, httpPost("/seed", kKeyA, kBin, std::vector<std::pair<std::string, std::string>>(), false)).status == 204,
+		"POST /seed A");
 
 	// The child, started while descriptors are plentiful.
 	int toChild[2], fromChild[2];
@@ -200,7 +220,7 @@ int main(int argc, char** argv) {
 	rlimit original;
 	getrlimit(RLIMIT_NOFILE, &original);
 	rlimit low = original;
-	low.rlim_cur = (rlim_t)(openDescriptors() + 6);
+	low.rlim_cur = (rlim_t)(stableDescriptors() + 6);
 	setrlimit(RLIMIT_NOFILE, &low);
 
 	ssize_t sent = write(toChild[1], "go\n", 3);
@@ -229,8 +249,16 @@ int main(int argc, char** argv) {
 		fclose(log);
 	}
 	std::cout << "logged while out of descriptors:\n" << logged;
-	check(countLines(logged, "accept() failed: Too many open files") == 1,
-		"the accept() failure was logged exactly once");
+	// Logged once per episode of failures, not once per retry: about 15
+	// retries fit in the 1.5 s above. A descriptor freed meanwhile (for
+	// example a connection the service closes late) ends an episode and
+	// may start another one, so a second episode is allowed, as long as
+	// every episode but the last one was followed by a recovery line.
+	int failedLines = countLines(logged, "accept() failed: Too many open files");
+	int recoveredLines = countLines(logged, "accepting connections again after");
+	check(failedLines >= 1 && failedLines <= 2 && (failedLines == recoveredLines || failedLines == recoveredLines + 1),
+		"the accept() failure was logged once per episode: " + std::to_string(failedLines) + " failure line(s), " +
+		std::to_string(recoveredLines) + " recovery line(s)");
 
 	// The child lets go of its connections; the service accepts again.
 	close(toChild[1]);
