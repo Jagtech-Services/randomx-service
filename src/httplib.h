@@ -1428,7 +1428,8 @@ inline bool is_header_space(char c) {
 // is not the same as a missing one: an empty RandomX-Algorithm is a 400). A
 // line with no colon after the first character yields nothing and is
 // ignored, as before. This replaces a std::regex match whose recursion depth
-// grew with the line length.
+// grew with the line length. Used for the headers of responses the client
+// reads; the server reads those of requests with parse_request_header_line.
 inline bool parse_header_line(const char *line, size_t len, std::string &key,
                               std::string &val) {
   if (len < 2 || line[len - 2] != '\r' || line[len - 1] != '\n') {
@@ -1446,6 +1447,58 @@ inline bool parse_header_line(const char *line, size_t len, std::string &key,
   }
   size_t end = len;
   while (end > begin && is_header_space(line[end - 1])) {
+    --end;
+  }
+  key.assign(line, colon);
+  val.assign(line + begin, end - begin);
+  return true;
+}
+
+// The characters a header name may hold (tchar, RFC 9110 section 5.6.2).
+inline bool is_token_char(char c) {
+  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9')) {
+    return true;
+  }
+  switch (c) {
+  case '!': case '#': case '$': case '%': case '&': case '\'':
+  case '*': case '+': case '-': case '.': case '^': case '_':
+  case '`': case '|': case '~': return true;
+  default: return false;
+  }
+}
+
+// A header line of a request, read strictly (RFC 9112 section 5, RFC 9110
+// section 5): a name of token characters with the colon right after it, a
+// value without control characters other than HTAB, and CRLF. Any other
+// line makes the request a 400: a line without a colon or with an empty
+// name, white space (or anything else a name cannot hold) before the
+// colon, a line that starts with white space (obs-fold, a continuation of
+// the line before it), a line that ends in a bare LF, and CR or NUL in a
+// value. Such lines used to be skipped, so the service could read the
+// headers differently from a proxy in front of it ("Content-Length : 5").
+// The client keeps reading responses with parse_header_line.
+inline bool parse_request_header_line(const char *line, size_t len,
+                                      std::string &key, std::string &val) {
+  if (len < 2 || line[len - 2] != '\r' || line[len - 1] != '\n') {
+    return false;
+  }
+  len -= 2;
+  size_t colon = 0;
+  while (colon < len && is_token_char(line[colon])) {
+    ++colon;
+  }
+  if (colon == 0 || colon >= len || line[colon] != ':') { return false; }
+  for (size_t i = colon + 1; i < len; ++i) {
+    auto c = static_cast<unsigned char>(line[i]);
+    if (c != '\t' && (c < 0x20 || c == 0x7f)) { return false; }
+  }
+  size_t begin = colon + 1;
+  while (begin < len && (line[begin] == ' ' || line[begin] == '\t')) {
+    ++begin;
+  }
+  size_t end = len;
+  while (end > begin && (line[end - 1] == ' ' || line[end - 1] == '\t')) {
     --end;
   }
   key.assign(line, colon);
@@ -2435,6 +2488,9 @@ inline bool parse_request_line(const char *s, Request &req) {
 //    first CPPHTTPLIB_HEADER_MAX_LENGTH bytes is a 414 at once
 //  - header lines: at most CPPHTTPLIB_HEADER_MAX_LENGTH bytes each and
 //    CPPHTTPLIB_HEADER_MAX_COUNT of them, else 400
+//  - new: a malformed header line is a 400 (see parse_request_header_line;
+//    it used to be skipped), and so is a bare LF anywhere: every line ends
+//    in CRLF, the blank one after the headers included
 //  - POST, PUT and PATCH bodies: Content-Length or Transfer-Encoding:
 //    chunked, at most payload_max_length bytes of content, else 413. New: a
 //    declared length over the limit is a 413 at once; the body is not read
@@ -2522,7 +2578,10 @@ public:
         }
         ++header_lines_;
         std::string key, val;
-        if (!uri_too_long_ && parse_header_line(p, len, key, val)) {
+        if (!parse_request_header_line(p, len, key, val)) {
+          return fail(uri_too_long_ ? 414 : 400);
+        }
+        if (!uri_too_long_) {
           req.headers.emplace(std::move(key), std::move(val));
         }
         break;

@@ -285,6 +285,60 @@ namespace {
 		expectStatus(httpGet("/" + std::string(100000, 'a'), false), 414, "URI of 100000 bytes");
 	}
 
+	// A hash request with extra header lines, as sent: its body is kInput.
+	std::string hashWithLines(const std::string& lines, const std::string& end = "\r\n") {
+		return "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n" + lines +
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nContent-Length: " + std::to_string(std::string(kInput).size()) +
+			"\r\n" + end + kInput;
+	}
+
+	// A 400 at once, and the connection is closed after it (the rest of
+	// it cannot be read as requests).
+	void expectRefusedLine(const std::string& request, const std::string& what) {
+		RawConn conn;
+		check(conn.open(port, 10), what + ": connect");
+		auto start = std::chrono::steady_clock::now();
+		Response res = conn.request(request);
+		long long ms = millisSince(start);
+		check(res.status == 400 && ms < 2000, what + ": status " + std::to_string(res.status) + " after " +
+			std::to_string(ms) + " ms, want 400 at once");
+		check(conn.peerClosed(2000), what + ": the connection is closed after the 400");
+	}
+
+	// Malformed header lines are a 400; they used to be skipped, so the
+	// service could read the headers differently from a proxy in front of
+	// it. Bare LF line ends are refused everywhere, as they already were
+	// in the request line and in chunked bodies.
+	void malformedHeaderLines() {
+		expectRefusedLine(hashWithLines("X-No-Colon\r\n"), "header line without a colon");
+		expectRefusedLine(hashWithLines(": no name\r\n"), "header line with an empty name");
+		expectRefusedLine(hashWithLines("X-Space : v\r\n"), "space before the colon");
+		expectRefusedLine(hashWithLines("X-Tab\t: v\r\n"), "tab before the colon");
+		expectRefusedLine(hashWithLines("X(A): v\r\n"), "header name that is not a token");
+		expectRefusedLine(hashWithLines("X-A: v\r\n continued\r\n"), "obs-fold continuation line (space)");
+		expectRefusedLine(hashWithLines("X-A: v\r\n\tcontinued\r\n"), "obs-fold continuation line (tab)");
+		expectRefusedLine("POST /hash HTTP/1.1\r\n Host: 127.0.0.1\r\n\r\n", "white space before the first header line");
+		expectRefusedLine(hashWithLines("X-A: v\n"), "header line ending in a bare LF");
+		expectRefusedLine("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\nContent-Type: application/x.randomx+bin\n"
+			"Content-Length: 3\n\nabc", "every header line ending in a bare LF");
+		expectRefusedLine(hashWithLines("", "\n"), "blank line of a bare LF");
+		expectRefusedLine(hashWithLines("X-A: a\rb\r\n"), "CR in a header value");
+		expectRefusedLine(hashWithLines(std::string("X-A: a") + '\0' + "b\r\n"), "NUL in a header value");
+		expectRefusedLine(hashWithLines("X-A: a\x01" "b\r\n"), "control character in a header value");
+		expectRefusedLine("GET /info HTTP/1.1\n\r\n", "request line ending in a bare LF");
+		// A framing header the service skipped while a proxy may not.
+		expectRefusedLine("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nTransfer-Encoding : chunked\r\nContent-Length: 3\r\n\r\nabc",
+			"Transfer-Encoding with a space before the colon");
+		// Still fine: a value with tabs and bytes over 0x7f, and an empty one.
+		{
+			Response res = oneShot(port, hashWithLines("X-Text: caf\xc3\xa9\tand\ttabs\r\nX-Empty:\r\n"), 30);
+			check(res.status == 200 && res.body == kHashA, "header values with tabs and UTF-8: status " +
+				std::to_string(res.status));
+		}
+		expectAlive("malformed header lines");
+	}
+
 }
 
 int main() {
@@ -303,6 +357,7 @@ int main() {
 	bodyLimits();
 	ambiguousFraming();
 	headerLimits();
+	malformedHeaderLines();
 
 	server.stop();
 	if (failures() != 0) {
