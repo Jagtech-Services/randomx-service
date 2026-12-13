@@ -2867,9 +2867,11 @@ inline socket_t Server::create_server_socket(const char *host, int port,
         if (::bind(sock, ai.ai_addr, static_cast<int>(ai.ai_addrlen))) {
           return false;
         }
-        if (::listen(sock, 5)) { // Listen through 5 channels
-          return false;
-        }
+        // The kernel caps the backlog at net.core.somaxconn. A backlog of
+        // 5 dropped connection attempts (each costing the client a 1 s,
+        // then 3 s SYN retransmit) whenever more than a handful of clients
+        // connected at once, for example after a restart.
+        if (::listen(sock, SOMAXCONN)) { return false; }
         return true;
       },
       socket_flags);
