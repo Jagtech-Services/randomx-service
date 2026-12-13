@@ -14,6 +14,7 @@ Limits that apply to every request:
 * a request with a body (`POST`) must announce its length with `Content-Length` or send it chunked (`Transfer-Encoding: chunked`); otherwise `411 Length Required`
 * the request body may hold at most 20000 bytes either way; otherwise `413 Payload Too Large`
 * a malformed `Content-Length` or chunk size, a `Transfer-Encoding` other than `chunked`, or a request with both `Transfer-Encoding` and `Content-Length`, is a `400 Bad Request`
+* a `GET`, `HEAD`, `OPTIONS` or `DELETE` request has no body: one with `Transfer-Encoding`, or with a `Content-Length` other than 0, is a `400 Bad Request`
 
 After a `400`, `411`, `413` or `414` caused by these limits the service closes the connection.
 

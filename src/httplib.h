@@ -2430,6 +2430,10 @@ inline bool parse_request_line(const char *s, Request &req) {
 //  - new: both Transfer-Encoding and Content-Length is a 400 (RFC 9112
 //    section 6.1: the framing is ambiguous, a request smuggled in the body
 //    must not be served)
+//  - new: the framing headers are checked for every method, and a GET,
+//    HEAD, OPTIONS or DELETE with a body (Transfer-Encoding, or a
+//    Content-Length other than 0) is a 400. Their bodies used to be left
+//    unread, to be parsed as the next request.
 //  - new: neither is a 411 Length Required. RFC 9112 gives such a request an
 //    empty body; every POST of this service needs one, and taking what
 //    follows as the next request would turn a client's body into a bogus
@@ -2612,31 +2616,40 @@ private:
     return Failed;
   }
 
-  // Called at the blank line that ends the headers.
+  // Called at the blank line that ends the headers. The framing headers
+  // are checked whatever the method: a proxy in front of the service frames
+  // every request by them.
   Result start_body(size_t payload_max_length) {
-    if (req.method != "POST" && req.method != "PUT" && req.method != "PATCH") {
-      return complete();
-    }
-    if (req.get_header_value("Content-Encoding") == "gzip") { return fail(415); }
     bool chunked = has_header(req.headers, "Transfer-Encoding");
     bool length = has_header(req.headers, "Content-Length");
-    if (chunked) {
-      // The only transfer coding this server reads is chunked; a body in
-      // any other coding cannot be delimited.
-      if (length || req.get_header_value_count("Transfer-Encoding") != 1 ||
-          !is_chunked_transfer_encoding(req.headers)) {
-        return fail(400);
-      }
-      state_ = ChunkSize;
-      return NeedMore;
+    // The only transfer coding this server reads is chunked; a body in any
+    // other coding cannot be delimited, and with Content-Length as well the
+    // framing is ambiguous.
+    if (chunked && (length ||
+                    req.get_header_value_count("Transfer-Encoding") != 1 ||
+                    !is_chunked_transfer_encoding(req.headers))) {
+      return fail(400);
     }
-    if (!length) { return fail(411); }
     uint64_t len = 0;
-    if (!parse_content_length(req.headers, len)) {
+    if (length && !parse_content_length(req.headers, len)) {
       // Not a decimal number, out of range, or several that disagree:
       // where the body ends is unknown.
       return fail(400);
     }
+    if (req.method != "POST" && req.method != "PUT" && req.method != "PATCH") {
+      // GET, HEAD, OPTIONS and DELETE take no body here. One that comes
+      // with a body anyway would have it read as the next request: a
+      // request smuggled past a proxy that frames by Content-Length or
+      // Transfer-Encoding (RFC 9112 section 11.2).
+      if (chunked || len > 0) { return fail(400); }
+      return complete();
+    }
+    if (req.get_header_value("Content-Encoding") == "gzip") { return fail(415); }
+    if (chunked) {
+      state_ = ChunkSize;
+      return NeedMore;
+    }
+    if (!length) { return fail(411); }
     remaining_ = len;
     if (len > payload_max_length) {
       state_ = Discard;
