@@ -137,18 +137,11 @@ namespace randomx {
 		// that seed is not resident (including while it is being built).
 		bool acquire(const std::string* seedHex, Pin& pin);
 		void release(const Pin& pin);
-		enum class Residency { Resident, Pending, Missing };
-
-		// For a hash request: Resident if its seed (seedHex, or the most
-		// recently activated seed when null) can be pinned now. If that
-		// seed is being built or queued for a build (for a null seedHex:
-		// the most recently activated slot is being rebuilt), attaches a
-		// callback from makeWaiter to that build and returns Pending: the
-		// request waits for the build without a thread, as a POST /seed
-		// for it does. Otherwise Missing.
-		Residency awaitResident(const std::string* seedHex, const WaitFactory& makeWaiter);
-		// Whether a build is running or queued.
-		bool buildPending();
+		// Same lookup as acquire, without pinning. A hash request never
+		// waits for a build: its seed is resident, or it is answered 422
+		// (the client sends the seed with POST /seed, which waits for the
+		// build, and retries).
+		bool isResident(const std::string* seedHex);
 
 		// POST /seed. If the seed is resident, marks it most recently used
 		// and current and returns Resident. Otherwise attaches a callback

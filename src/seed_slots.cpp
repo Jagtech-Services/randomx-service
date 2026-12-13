@@ -301,32 +301,9 @@ namespace randomx {
 		return std::shared_ptr<BuildRequest>();
 	}
 
-	SeedSlots::Residency SeedSlots::awaitResident(const std::string* seedHex, const WaitFactory& makeWaiter) {
+	bool SeedSlots::isResident(const std::string* seedHex) {
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (resolve(seedHex) >= 0) {
-			return Residency::Resident;
-		}
-		if (stopping_) {
-			return Residency::Missing;
-		}
-		std::shared_ptr<BuildRequest> request;
-		if (seedHex != nullptr) {
-			request = findRequest(*seedHex);
-		}
-		else if (slots_[current_].state == State::Building) {
-			// Builds run one at a time: the slot being built is building_'s.
-			request = building_;
-		}
-		if (!request) {
-			return Residency::Missing;
-		}
-		request->waiters.push_back(makeWaiter());
-		return Residency::Pending;
-	}
-
-	bool SeedSlots::buildPending() {
-		std::lock_guard<std::mutex> lock(mutex_);
-		return building_ || !queue_.empty();
+		return resolve(seedHex) >= 0;
 	}
 
 	SeedSlots::SeedResult SeedSlots::seed(const std::string& seed, const WaitFactory& makeWaiter) {

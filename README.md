@@ -25,8 +25,10 @@ So `-threads` does not have to match the number of clients or connections: set i
 Each slot is `empty`, `building` or `ready`, and holds one seed. `POST /seed` with a seed that is held returns at once. Otherwise the builder takes an empty slot, or the least recently used one, waits only for the hashes that are being computed with that slot at that moment, and rebuilds it. While it builds:
 
 * hashes with the seeds in the other slots are served as usual;
-* a hash with the seed being built (or waiting to be built) waits for that build, holding no thread, and is computed once the seed is ready; a hash with the seed the slot held before is answered `422` at once;
+* a hash with the seed being built (or waiting to be built), or with the seed the slot held before, is answered `422` at once: no hash waits for a build. Before the first seed has been built every hash is answered `403`, also while that first build is under way;
 * another `POST /seed` with the same seed waits for that build instead of starting a second one; a `POST /seed` with yet another seed is built after it.
+
+A client that gets a `403` or `422` sends the seed with `POST /seed`, which joins the build in progress (or starts one) and returns once the seed is ready, and then retries the hash. go-xmr-lib does this by itself from version 1.2.0 (1.1.0 does it for a `403` only); it bounds `POST /seed` at 2 minutes and `/hash` at 10 seconds, shorter than a full-memory build.
 
 A full-memory build takes about 15 to 30 seconds on a 4-core machine, depending on `-threads` (see `last_build_ms` in `GET /info`); a light-mode build takes about a second.
 
@@ -96,7 +98,8 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `reseed_deadlock_regression`: concurrent `/seed` requests for different new seeds;
 * `reseed_keepalive`: a client hashing over one keep-alive connection is served without interruption while another seed is built;
 * `many_connections`: 1024 concurrent keep-alive connections with 2 hash workers;
-* `slot_builds`: what is served while a slot builds, hashes and `/seed` requests waiting for a build, a failed build, and least-recently-used eviction;
+* `slot_builds`: what is served while a slot builds, `/seed` requests joining a build, a failed build, and least-recently-used eviction;
+* `seed_being_built`: hashes for a seed that is being built are answered `403` or `422` at once and leave no connection behind, and a client that then sends the seed and retries gets its hash from a single build;
 * `http_hardening`: malformed, ambiguous and oversized requests (chunk sizes, `Content-Length`, `Transfer-Encoding`, long request lines and headers, bodies over 20000 bytes, empty inputs);
 * `fd_exhaustion`: running out of file descriptors;
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;

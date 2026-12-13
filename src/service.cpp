@@ -384,10 +384,10 @@ namespace randomx {
 		}
 	}
 
-	// A /hash or /batch request waiting for its seed's build, for a hash
-	// worker, or running on one. The request and response belong to the
-	// deferred exchange, which stays alive until done() has been called or
-	// dropped (dropping it closes the connection unanswered).
+	// A /hash or /batch request waiting for a hash worker, or running on
+	// one. The request and response belong to the deferred exchange, which
+	// stays alive until done() has been called or dropped (dropping it
+	// closes the connection unanswered).
 	struct HashJob {
 		const httplib::Request* req = nullptr;
 		httplib::Response* res = nullptr;
@@ -512,9 +512,9 @@ namespace randomx {
 		// seed or algorithm, bad body) never waits behind queued hashes.
 		auto startHash = [this](const httplib::Request& req, httplib::Response& res) -> bool {
 			allowCors("POST", req, res);
-			// No seed was ever set, and none is being built: 403 (the client
-			// should POST /seed first).
-			if (!data_->slots_.initialized() && !data_->slots_.buildPending()) {
+			// No seed was ever built: 403 (the client should POST /seed
+			// first), also while the first build is under way.
+			if (!data_->slots_.initialized()) {
 				res.status = 403;
 				return false;
 			}
@@ -530,40 +530,22 @@ namespace randomx {
 			job.res = &res;
 			return true;
 		};
-		ServicePrivate* d = data_.get();
-		auto submit = [this, d](const std::shared_ptr<HashJob>& job) {
-			d->pool_->submit([this, d, job](ServiceWorker& w) { computeHashJob(w, *job); });
-		};
-		// A request whose seed is resident goes to the hash workers. One
-		// whose seed is being built, or queued for a build, waits for that
-		// build without a thread (like POST /seed for it) and then goes to
-		// the hash workers. Any other is a 422 (403 before the first seed).
-		auto dispatch = [d, submit](httplib::Response& res, const std::shared_ptr<HashJob>& job) {
-			auto residency = d->slots_.awaitResident(job->hasSeed ? &job->seedHex : nullptr,
-				[d, submit, job, &res]() -> SeedSlots::SeedCallback {
-					job->done = res.defer();
-					return [d, submit, job](bool ok) {
-						if (ok) {
-							// The worker checks the seed again: it may be evicted
-							// before the job runs.
-							submit(job);
-							return;
-						}
-						job->res->status = d->slots_.initialized() ? 422 : 403;
-						job->done();
-					};
-				});
-			switch (residency) {
-			case SeedSlots::Residency::Resident:
-				job->done = res.defer();
-				submit(job);
-				break;
-			case SeedSlots::Residency::Pending:
-				break;
-			case SeedSlots::Residency::Missing:
-				res.status = d->slots_.initialized() ? 422 : 403;
-				break;
+		// A request whose seed is resident goes to the hash workers. Any
+		// other is a 422 at once, also while its seed is being built or
+		// queued for a build (and, without a RandomX-Seed header, while the
+		// most recently activated slot is rebuilt): a hash never waits for a
+		// build. The client sends the seed with POST /seed, which joins the
+		// build and is answered when it is done, and retries; go-xmr-lib
+		// does that by itself, within its 10 s bound for /hash.
+		auto dispatch = [this](httplib::Response& res, const std::shared_ptr<HashJob>& job) {
+			if (!data_->slots_.isResident(job->hasSeed ? &job->seedHex : nullptr)) {
+				res.status = 422;
+				return;
 			}
+			job->done = res.defer();
+			// The worker checks the seed again: its slot may be rebuilt
+			// before the job runs.
+			data_->pool_->submit([this, job](ServiceWorker& w) { computeHashJob(w, *job); });
 		};
 		data_->server_
 			.Get("/info", [this](const httplib::Request& req, httplib::Response& res) {
@@ -608,9 +590,9 @@ namespace randomx {
 				info << "],\n";
 				info << "	\"seed_slots\": " << snap.slots.size() << ",\n";
 				// Every slot: "ready" (hashes with its seed are served),
-				// "building" (its seed is being built; hashes with it wait
-				// for the build, hashes with the seed it held before are a
-				// 422) or "empty".
+				// "building" (its seed is being built; hashes with it, and
+				// with the seed it held before, are a 422 until the build is
+				// done) or "empty".
 				info << "	\"slots\": [";
 				for (size_t i = 0; i < snap.slots.size(); ++i) {
 					const SeedSlots::SlotInfo& slot = snap.slots[i];

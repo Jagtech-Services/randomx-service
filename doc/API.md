@@ -31,7 +31,7 @@ Returns information about the service instance, in JSON format. It answers at on
 * `seed`: the most recently activated RandomX seed (in hex format), or `null` if there is none or its slot is being rebuilt
 * `seeds`: every seed that can be hashed with right now, most recently used first
 * `seed_slots`: the number of seeds the service can hold at once (`-seeds`)
-* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot; hashes with it wait for the build, hashes with the seed the slot held before get `422`) or `empty` (`seed` is `null`)
+* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot; hashes with it, and with the seed the slot held before, get `422` until the build is done) or `empty` (`seed` is `null`)
 * `builds`: the number of slot builds completed since the service started
 * `last_build_ms`: how long the last slot build took, in milliseconds
 * `queued_hashes`: the number of `/hash` and `/batch` requests waiting for a hash worker
@@ -77,7 +77,7 @@ The service holds up to `-seeds` seeds at once (3 by default), each in its own s
 
 Slots are built one at a time, and a build never pauses the other slots:
 * before it overwrites a slot, the service waits only for the hashes that are being computed with that slot at that moment;
-* while it builds, hashes with the seeds in the other slots are served as usual; hashes with the seed being built, or with a seed waiting to be built, wait for that build without holding a thread and are computed when it is done (`422` if it fails); hashes with the seed the slot held before are answered `422` at once;
+* while it builds, hashes with the seeds in the other slots are served as usual; hashes with the seed being built, with a seed waiting to be built, or with the seed the slot held before are answered `422` at once (no hash waits for a build: send the seed with `POST /seed` and retry);
 * a `POST /seed` for a seed that is already being built, or waiting to be built, waits for that build and does not start another one; a `POST /seed` for a different new seed is built after the builds before it.
 
 Every hash is still calculated with a well-defined seed: a slot is never rebuilt while a hash uses it.
@@ -150,7 +150,7 @@ Calculates a RandomX hash value of the provided input. The input is extracted fr
 * the request body is malformed, or the `RandomX-Algorithm` header names an unsupported variant
 
 ##### 403 Forbidden
-* no seed has been set yet and none is being built (the `/seed` method must be called first)
+* no seed has been built yet, also while the first one is being built (send it with `POST /seed`, which returns once it is built, and retry)
 
 ##### 413 Payload Too Large
 * the POST body is larger than 20000 bytes
@@ -159,8 +159,7 @@ Calculates a RandomX hash value of the provided input. The input is extracted fr
 * the `Content-Type` header is missing or has an unsupported value
 
 ##### 422 Unprocessable Entity
-* the service does not hold the seed named by the `RandomX-Seed` header and is not building it or about to (send it with `POST /seed`, which returns once the seed is built, and retry)
-* a request whose seed is being built or waiting to be built (or, without the header, sent while the most recently activated seed's slot is being rebuilt) is not a `422`: it waits for that build and is then computed. It is a `422` only if that build fails, or if the seed's slot is taken by yet another seed before the request is computed
+* the service does not hold the seed named by the `RandomX-Seed` header right now (or, without the header, the most recently activated seed's slot is being rebuilt), including while that seed is being built or waiting to be built: the request does not wait for a build. Send the seed with `POST /seed`, which joins a build of it in progress (or starts one) and returns once the seed is ready, and retry; go-xmr-lib does this by itself
 
 #### Example
 
@@ -216,7 +215,7 @@ Calculates up to 256 RandomX hashes at once. The list of input values is provide
 * the request body is empty or malformed, or the `RandomX-Algorithm` header names an unsupported variant
 
 ##### 403 Forbidden
-* no seed has been set yet and none is being built (the `/seed` method must be called first)
+* no seed has been built yet, also while the first one is being built (send it with `POST /seed`, which returns once it is built, and retry)
 
 ##### 413 Payload Too Large
 * the POST body is larger than 20000 bytes or the batch contains more than 256 inputs
@@ -225,8 +224,7 @@ Calculates up to 256 RandomX hashes at once. The list of input values is provide
 * the `Content-Type` header is missing or has an unsupported value
 
 ##### 422 Unprocessable Entity
-* the service does not hold the seed named by the `RandomX-Seed` header and is not building it or about to (send it with `POST /seed`, which returns once the seed is built, and retry)
-* a request whose seed is being built or waiting to be built (or, without the header, sent while the most recently activated seed's slot is being rebuilt) is not a `422`: it waits for that build and is then computed. It is a `422` only if that build fails, or if the seed's slot is taken by yet another seed before the request is computed
+* the service does not hold the seed named by the `RandomX-Seed` header right now (or, without the header, the most recently activated seed's slot is being rebuilt), including while that seed is being built or waiting to be built: the request does not wait for a build. Send the seed with `POST /seed`, which joins a build of it in progress (or starts one) and returns once the seed is ready, and retry; go-xmr-lib does this by itself
 
 #### Example
 
