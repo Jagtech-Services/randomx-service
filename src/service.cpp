@@ -606,8 +606,9 @@ namespace randomx {
 				info << "	\"seed_slots\": " << snap.slots.size() << ",\n";
 				// Every slot: "ready" (hashes with its seed are served),
 				// "building" (its seed is being built, and hashes with it are
-				// a 422 until the build is done; the seed it held before is
-				// gone, so hashes with that one are a 422 too) or "empty".
+				// a 422 until the build is done, or a 403 while no seed has
+				// been built yet; the seed it held before is gone, so hashes
+				// with that one are a 422 too) or "empty".
 				info << "	\"slots\": [";
 				for (size_t i = 0; i < snap.slots.size(); ++i) {
 					const SeedSlots::SlotInfo& slot = snap.slots[i];

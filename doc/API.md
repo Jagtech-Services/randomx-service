@@ -35,7 +35,7 @@ Returns information about the service instance, in JSON format. It answers at on
 * `seed`: the most recently activated RandomX seed (in hex format), or `null` if there is none or its slot is being rebuilt
 * `seeds`: every seed that can be hashed with right now, most recently used first
 * `seed_slots`: the number of seeds the service can hold at once (`-seeds`)
-* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot, and hashes with it get `422` until the build is done; the seed the slot held before is gone, so hashes with that one get `422` too) or `empty` (`seed` is `null`)
+* `slots`: every seed slot with its `state` and `seed`: `ready` (hashes with this seed are served), `building` (this seed is being built into the slot, and hashes with it get `422` until the build is done, or `403` while no seed has been built yet; the seed the slot held before is gone, so hashes with that one get `422` too) or `empty` (`seed` is `null`)
 * `builds`: the number of slot builds completed since the service started
 * `last_build_ms`: how long the last slot build took, in milliseconds
 * `queued_hashes`: the number of `/hash` and `/batch` requests waiting for a hash worker
@@ -81,7 +81,7 @@ The service holds up to `-seeds` seeds at once (3 by default), each in its own s
 
 Slots are built one at a time, and a build never pauses the other slots:
 * before it overwrites a slot, the service waits only for the hashes that are being computed with that slot at that moment;
-* while it builds, hashes with the seeds in the other slots are served as usual; hashes with the seed being built, with a seed waiting to be built, or with the seed the slot held before are answered `422` at once (no hash waits for a build: send the seed with `POST /seed` and retry);
+* while it builds, hashes with the seeds in the other slots are served as usual; hashes with the seed being built, with a seed waiting to be built, or with the seed the slot held before are answered `422` at once, or `403` while no seed has been built yet (no hash waits for a build: send the seed with `POST /seed` and retry);
 * a `POST /seed` for a seed that is already being built, or waiting to be built, waits for that build and does not start another one; a `POST /seed` for a different new seed is built after the builds before it.
 
 On Linux a build runs at a lower CPU priority than hashing (`-build-nice`, 10 by default; see Build priority in the README). On an idle machine a full-memory build takes about 15 to 30 seconds; while hashing keeps every CPU busy it can take several times longer, and a `POST /seed` that waits for it waits that long.
