@@ -29,6 +29,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <atomic>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -153,6 +154,18 @@ namespace randomx {
 
 		void setBuildHook(BuildHook hook);
 
+		// How much lower than the rest of the service builds run: the
+		// builder thread and the threads that initialize a dataset get a
+		// nice value this much higher (at most 19), so that hashing keeps
+		// the CPU when both want it and a build takes what is left. 0
+		// leaves their priority as it is. Linux only, where the nice value
+		// is per thread; no effect elsewhere. Takes effect at the next
+		// build; going back to a smaller value needs CAP_SYS_NICE.
+		void setBuildNice(int nice);
+		static int defaultBuildNice() { return 10; }
+		// Whether setBuildNice has an effect on this platform.
+		static bool buildNiceSupported();
+
 	private:
 		struct Slot {
 			randomx_cache* cache = nullptr;
@@ -180,7 +193,12 @@ namespace randomx {
 		int resolve(const std::string* seedHex) const;
 		size_t chooseVictim() const;
 		void builderMain();
-		void build(size_t slot, const std::string& seed);
+		// On the builder thread, before each build: gives it the priority
+		// set with setBuildNice, and returns the nice value for the dataset
+		// threads (kKeepNice: leave theirs as it is).
+		int prepareBuildNice();
+		static const int kKeepNice = INT_MIN;
+		void build(size_t slot, const std::string& seed, int nice);
 		void allocate(size_t count, int flags, bool autoFlags);
 		void releaseMemory();
 
@@ -203,6 +221,13 @@ namespace randomx {
 		std::atomic<bool> initialized_;
 		BuildHook hook_;
 		std::thread builder_;
+		std::atomic<int> buildNice_;
+		// Builder thread only: its nice value when it first built, the one
+		// it has now, and the last one it tried to set.
+		bool niceKnown_ = false;
+		int baseNice_ = 0;
+		int appliedNice_ = 0;
+		int triedNice_ = kKeepNice;
 	};
 
 }

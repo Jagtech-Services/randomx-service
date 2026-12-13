@@ -162,6 +162,18 @@ namespace randomx {
 		data_->slots_.setBuildHook(hook);
 	}
 
+	void Service::setBuildNice(int nice) {
+		data_->slots_.setBuildNice(nice);
+	}
+
+	int Service::getDefaultBuildNice() {
+		return SeedSlots::defaultBuildNice();
+	}
+
+	bool Service::buildNiceSupported() {
+		return SeedSlots::buildNiceSupported();
+	}
+
 	bool Service::allowCors(const char* method, const httplib::Request& req, httplib::Response& res) {
 		if (req.has_header(HEADER_ORIGIN) && req.get_header_value(HEADER_ORIGIN) == data_->origin_) {
 			res.set_header("Access-Control-Allow-Origin", data_->origin_);

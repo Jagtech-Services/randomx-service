@@ -16,7 +16,7 @@ This is a fork of [tevador/randomx-service](https://github.com/tevador/randomx-s
 * One thread waits for network events (epoll on Linux, poll elsewhere) and accepts connections. An idle keep-alive connection costs no thread: it waits there until its next request arrives, for up to 5 seconds, and is closed after 5000 requests. So does a connection whose request is still arriving, or whose response the client is not reading yet: a request must arrive in full within 5 seconds of its first byte, and a response must be taken within 5 seconds, or the connection is closed.
 * Four I/O threads read requests from what has arrived and write responses as far as the socket takes them; they never wait for a client, and take at most 64 KiB from one connection before they serve the next one waiting. `GET /info`, every error answer and `POST /seed` for a seed that is already held are answered right there.
 * `-threads` hash workers, each with its own RandomX virtual machines, compute `/hash` and `/batch` requests first come, first served. A worker is busy only while it computes; it never waits for a client. A request that has waited at least a second and whose client has closed its connection (it timed out) is skipped instead of computed; `abandoned_requests` in `GET /info` counts these.
-* One builder thread builds seed slots, one at a time.
+* One builder thread builds seed slots, one at a time; in full-memory mode it spreads each dataset over `-threads` threads. On Linux these run at a lower priority than hashing (see Build priority below).
 
 So `-threads` does not have to match the number of clients or connections: set it to the number of CPU threads you want to spend on hashing (by default all of them). When more hashes are requested than workers are free, they wait in a queue in arrival order; `queued_hashes` in `GET /info` shows how many are waiting. In light mode a hash takes tens of milliseconds, in full-memory mode a few milliseconds.
 
@@ -30,9 +30,20 @@ Each slot is `empty`, `building` or `ready`, and holds one seed. `POST /seed` wi
 
 A client that gets a `403` or `422` sends the seed with `POST /seed`, which joins the build in progress (or starts one) and returns once the seed is ready, and then retries the hash. go-xmr-lib does this by itself from version 1.2.0 (1.1.0 does it for a `403` only); it bounds `POST /seed` at 2 minutes and `/hash` at 10 seconds, shorter than a full-memory build.
 
-A full-memory build takes about 15 to 30 seconds on a 4-core machine, depending on `-threads` (see `last_build_ms` in `GET /info`); a light-mode build takes about a second.
+A full-memory build takes about 15 to 30 seconds on an idle 4-core machine, depending on `-threads` (see `last_build_ms` in `GET /info`); a light-mode build takes about a second.
 
 With `-seeds 2` or more, a pool can send the next seed with `POST /seed` before it is needed (in Monero the next RandomX seed is known 64 blocks, about two hours, before it takes effect), so the switch costs no wait: the current seed keeps being served while the next one builds. The default of 3 slots also keeps the previous seed for late shares.
+
+### Build priority
+
+On Linux, builds run at a lower CPU priority than hashing: the builder thread and the threads that initialize a dataset get a nice value 10 higher than the rest of the service (`-build-nice`, from 0 to 19; the result is at most 19). When hashing leaves CPU time free, a build uses it and takes as long as on an idle machine. When hashing keeps every CPU busy, the scheduler gives a build thread about a tenth of the CPU time of a hashing thread (nice 10 against nice 0), so hashes with the seeds already held keep their throughput and latency, and the build takes longer: at full hashing load several times longer, which for a full-memory build on a 4-core machine can be a few minutes.
+
+That suits the ways a build happens in a pool:
+
+* pre-warming the next seed, which is known about two hours ahead: nobody waits for that build;
+* a seed that is not held, after a restart or at an epoch change without pre-warming: its hashes are answered `403` or `422` at once and cost almost no CPU, so the build gets the CPU that hashing gives up.
+
+The case to watch is a seed still in use that was evicted while hashing with the other seeds keeps every CPU busy: its clients wait in `POST /seed` for the whole build, and go-xmr-lib gives up on a `POST /seed` after 2 minutes. Keep `-seeds` at 3 or more so that the seeds in use are not evicted, or lower `-build-nice`; `-build-nice 0` builds at the priority of hashing, as before this option. On other systems the option has no effect. The startup output shows the value in use (`Build nice: 10`).
 
 ### Memory
 
@@ -78,6 +89,7 @@ Supported options:
   -flags <number>    Use specific RandomX flags (default: auto)
   -seeds <number>    Number of concurrently-held seed/cache/dataset slots (default: 3)
   -algo <string>     Algorithm for requests that do not name one: rx/0 or rx/2 (default: rx/0)
+  -build-nice <n>    Build seeds at a lower priority than hashing: nice +n, 0 to 19 (default: 10; Linux only)
   -origin <string>   Allow cross-origin requests from a specific web page
   -log               Log all HTTP requests to stdout
   -help              Display this message
@@ -107,6 +119,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `fd_exhaustion`: running out of file descriptors;
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
 * `slow_clients`: clients that send their requests slowly, never finish them, or do not read their responses do not delay anyone else;
+* `build_nice`: a build runs at the nice value set with `-build-nice` (10 above the rest of the service by default, unchanged with 0), and no other thread's priority changes;
 * `abandoned_requests`: queued hashes of clients that went away are skipped, and clients still connected are answered, also when they closed their sending side together with their last request (pipelined or not).
 
 CI also runs them under ThreadSanitizer and under AddressSanitizer with UndefinedBehaviorSanitizer. To do the same locally, configure a separate build directory, for example:

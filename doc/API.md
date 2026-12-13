@@ -84,6 +84,8 @@ Slots are built one at a time, and a build never pauses the other slots:
 * while it builds, hashes with the seeds in the other slots are served as usual; hashes with the seed being built, with a seed waiting to be built, or with the seed the slot held before are answered `422` at once (no hash waits for a build: send the seed with `POST /seed` and retry);
 * a `POST /seed` for a seed that is already being built, or waiting to be built, waits for that build and does not start another one; a `POST /seed` for a different new seed is built after the builds before it.
 
+On Linux a build runs at a lower CPU priority than hashing (`-build-nice`, 10 by default; see Build priority in the README). On an idle machine a full-memory build takes about 15 to 30 seconds; while hashing keeps every CPU busy it can take several times longer, and a `POST /seed` that waits for it waits that long.
+
 Every hash is still calculated with a well-defined seed: a slot is never rebuilt while a hash uses it.
 
 A seed serves both RandomX variants: the cache and dataset do not depend on the algorithm.

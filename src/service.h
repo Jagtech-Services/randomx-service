@@ -99,9 +99,19 @@ namespace randomx {
 		static const char* randomxVersion();
 
 		// Test hook: runs on the slot builder thread right before a slot is
-		// built (after in-flight hashes on it have finished), with the slot
-		// index and the seed in hex. Blocking in it holds the build.
+		// built (after in-flight hashes on it have finished, and with the
+		// builder at its build priority), with the slot index and the seed
+		// in hex. Blocking in it holds the build.
 		void setBuildHook(std::function<void(size_t slot, const std::string& seedHex)> hook);
+
+		// Builds run this much lower in priority than hashing: on Linux the
+		// builder thread and the threads that initialize a dataset get a
+		// nice value this much higher (at most 19). 0 leaves their priority
+		// as it is; no effect on other systems. Set it before the first
+		// build (see -build-nice in main.cpp).
+		void setBuildNice(int nice);
+		static int getDefaultBuildNice();
+		static bool buildNiceSupported();
 	private:
 		void computeHashJob(ServiceWorker& worker, HashJob& job);
 
