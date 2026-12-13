@@ -130,6 +130,10 @@ typedef SOCKET socket_t;
 #endif
 #include <pthread.h>
 #include <signal.h>
+#ifdef __linux__
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
+#endif
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -478,6 +482,7 @@ private:
   void make_readable(detail::ServerConnection *conn);
   void expire_parked_connections();
   void close_connection(detail::ServerConnection *conn);
+  void close_expired_connection(detail::ServerConnection *conn);
   int next_timeout_ms();
   void log_error(const std::string &message);
 
@@ -2941,6 +2946,28 @@ inline SendResult send_output(ServerConnection &conn) {
   return SendResult::Sent;
 }
 
+// Whether the kernel still holds bytes of this socket that the peer has not
+// acknowledged. Known on Linux only; false elsewhere.
+inline bool has_unsent_output(socket_t sock) {
+#if defined(__linux__) && defined(SIOCOUTQ)
+  int queued = 0;
+  return ioctl(sock, SIOCOUTQ, &queued) == 0 && queued > 0;
+#else
+  (void)sock;
+  return false;
+#endif
+}
+
+// Makes the next close of the socket reset the connection and discard what
+// has not been sent, instead of leaving that to the kernel to deliver.
+inline void set_abortive_close(socket_t sock) {
+  struct linger no_linger;
+  no_linger.l_onoff = 1;
+  no_linger.l_linger = 0;
+  setsockopt(sock, SOL_SOCKET, SO_LINGER,
+             reinterpret_cast<const char *>(&no_linger), sizeof(no_linger));
+}
+
 // Whether the client has closed its side of the connection or reset it.
 // Does not consume anything.
 inline bool peer_closed(socket_t sock) {
@@ -3795,7 +3822,23 @@ inline void Server::expire_parked_connections() {
       expired.push_back(conn);
     }
   }
-  for (auto conn : expired) { close_connection(conn); }
+  for (auto conn : expired) { close_expired_connection(conn); }
+}
+
+// Closes a connection whose deadline has passed. If bytes of a response
+// are still to be sent then, the client has not taken them in time: the
+// rest of a response the socket had no room for, or responses the kernel
+// holds while the connection waited for its next request (the client
+// pipelined its requests and does not read). The connection is then reset.
+// An ordinary close would leave the unsent bytes to the kernel, which keeps
+// them, megabytes if the send buffer has grown, and keeps offering them to
+// the client for about 100 s without telling it anything. An idle
+// connection whose client has read everything is closed as before.
+inline void Server::close_expired_connection(detail::ServerConnection *conn) {
+  if (conn->has_pending_output() || detail::has_unsent_output(conn->sock)) {
+    detail::set_abortive_close(conn->sock);
+  }
+  close_connection(conn);
 }
 
 inline void Server::log_error(const std::string &message) {
@@ -3901,7 +3944,7 @@ inline void Server::serve(detail::ServerConnection *conn) {
       // that always has more to read never gets back to the poller, where
       // parked connections expire.
       if (conn->request_started && now >= conn->request_deadline) {
-        close_connection(conn);
+        close_expired_connection(conn);
         return;
       }
       // Keep only the unparsed bytes, then take whatever has arrived.

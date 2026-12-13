@@ -40,6 +40,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/ioctl.h>
+#ifdef __linux__
+#include <linux/sockios.h>
+#endif
 
 #include <iostream>
 #include <string>
@@ -330,6 +334,126 @@ namespace {
 
 }
 
+namespace {
+
+	// The server's end of the connection whose client end is fd. The
+	// service runs in this process, so that is one of its own sockets: the
+	// one whose peer is fd's local address.
+	int serverEndOf(int fd) {
+		sockaddr_in local;
+		socklen_t len = sizeof(local);
+		if (getsockname(fd, (sockaddr*)&local, &len) != 0) {
+			return -1;
+		}
+		auto start = std::chrono::steady_clock::now();
+		while (millisSince(start) < 3000) {
+			for (int other = 3; other < 1024; ++other) {
+				sockaddr_in peer;
+				socklen_t peerLen = sizeof(peer);
+				if (other != fd && getpeername(other, (sockaddr*)&peer, &peerLen) == 0 && peer.sin_family == AF_INET &&
+					peer.sin_port == local.sin_port && peer.sin_addr.s_addr == local.sin_addr.s_addr) {
+					return other;
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		return -1;
+	}
+
+	// When, in ms after start, the connection of fd was reset by its peer;
+	// -1 if it was not within limitMs. Nothing is read from fd.
+	long long resetAfter(int fd, std::chrono::steady_clock::time_point start, long long limitMs) {
+		while (millisSince(start) < limitMs) {
+			pollfd p;
+			p.fd = fd;
+			p.events = 0;
+			p.revents = 0;
+			if (poll(&p, 1, 20) > 0 && (p.revents & (POLLERR | POLLHUP)) != 0) {
+				int err = 0;
+				socklen_t len = sizeof(err);
+				getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+				return err == ECONNRESET ? millisSince(start) : -1;
+			}
+		}
+		return -1;
+	}
+
+	// A client that does not read its answers is given up on after 5 s,
+	// and its connection is then reset. It used to be closed in the
+	// ordinary way, which leaves the unsent answers to the kernel: that
+	// keeps them, megabytes for one connection, and keeps offering them to
+	// the client for about 100 s more, and the client is told nothing
+	// until then.
+	//
+	// The client sends its requests in one piece, small enough for the
+	// server to read at once, so nothing unread is left on the server's
+	// side: closing a socket with unread input resets the connection
+	// anyway. The server's send buffer is set from here, so that the case
+	// does not depend on how far the kernel lets it grow: small, and an
+	// answer is stuck in the server; large, and all the answers are in the
+	// kernel's send queue while the server waits for the next request.
+	void unreadResponses() {
+#ifdef __linux__
+		Response sample = oneShot(port, httpGet("/info", false), 30);
+		const size_t answerSize = sample.headers.size() + sample.body.size();
+		check(sample.status == 200 && answerSize > 300, "GET /info for the size of an answer");
+		struct Case {
+			const char* what;
+			int sendBuffer;
+			int requests;
+			bool stuckInServer;
+		};
+		const Case cases[] = {
+			{ "an answer the socket has no room for", 4096, 400, true },
+			{ "answers left in the socket's send queue", 262144, 200, false },
+		};
+		for (const Case& c : cases) {
+			const std::string what = c.what;
+			int before = stableDescriptors();
+			int fd = openRaw(4096);
+			check(fd >= 0, what + ": connect");
+			int serverEnd = serverEndOf(fd);
+			check(serverEnd >= 0, what + ": the server's end of the connection was not found");
+			if (fd < 0 || serverEnd < 0) {
+				continue;
+			}
+			int size = c.sendBuffer;
+			check(setsockopt(serverEnd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0, what + ": set the server's send buffer");
+			std::string requests;
+			for (int i = 0; i < c.requests; ++i) {
+				requests += "GET /info HTTP/1.1\r\n\r\n";
+			}
+			auto start = std::chrono::steady_clock::now();
+			check(sendSome(fd, requests) == requests.size(), what + ": send " + std::to_string(c.requests) + " requests");
+
+			// Where the answers are after a second: what the kernel still
+			// has to send, against all of them.
+			std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+			int queued = -1;
+			check(ioctl(serverEnd, SIOCOUTQ, &queued) == 0, what + ": SIOCOUTQ");
+			const long long total = (long long)c.requests * (long long)answerSize;
+			std::cout << what << ": " << queued << " bytes in the server's send queue, about " << total << " bytes of answers" << std::endl;
+			if (c.stuckInServer) {
+				check(queued > 0 && queued < total / 4, what + ": most of the answers should not fit in the send queue");
+			}
+			else {
+				check(queued > total * 3 / 4, what + ": the send queue should hold nearly all the answers");
+			}
+
+			long long ms = resetAfter(fd, start, 9000);
+			std::cout << what << ": connection reset after " << ms << " ms" << std::endl;
+			check(ms >= 4500 && ms < 9000, what + ": connection reset after " + std::to_string(ms) +
+				" ms, want about 5000 (-1: not reset within 9 s)");
+			int after = stableDescriptors();
+			check(after == before + 1, what + ": " + std::to_string(after) + " descriptors, " + std::to_string(before) +
+				" before the client connected");
+			::close(fd);
+		}
+#endif
+	}
+
+}
+
 int main() {
 	startWatchdog(240, "slow_clients");
 	Server server(2, lightFlags(), 2);
@@ -343,6 +467,7 @@ int main() {
 	trickledRequests();
 	slowRequests();
 	stalledReaders();
+	unreadResponses();
 
 	Response info;
 	check(timedInfo(info) < kFreshLimitMs && info.status == 200, "GET /info at the end");

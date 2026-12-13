@@ -120,7 +120,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `request_smuggling`: a `GET`, `HEAD`, `OPTIONS` or `DELETE` with a body is a `400` and closes the connection, so a request hidden in that body is never served;
 * `fd_exhaustion`: running out of file descriptors;
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
-* `slow_clients`: clients that send their requests slowly, never finish them, or do not read their responses do not delay anyone else;
+* `slow_clients`: clients that send their requests slowly, never finish them, or do not read their responses do not delay anyone else, and the connection of one that does not read is reset after 5 seconds;
 * `build_nice`: a build runs at the nice value set with `-build-nice` (10 above the rest of the service by default, unchanged with 0), and no other thread's priority changes;
 * `empty_seed`: the empty seed, also as the first seed, is hashed like any other (in light mode with the JIT compiler it used to get wrong hashes);
 * `access_log`: the access log holds one well-formed line for each request, whatever its path and `Referer` hold;
