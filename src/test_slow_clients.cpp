@@ -186,7 +186,7 @@ namespace {
 			"POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\n",        // headers without their end
 			head + "Content-Length: 1000\r\n\r\nx",              // 1 of 1000 body bytes
 			head + "Transfer-Encoding: chunked\r\n\r\n5\r\nab",  // part of a chunk
-			head + "Content-Length: 30000\r\n\r\n",              // an oversized body, never sent
+			head + "Content-Length: 20000\r\n\r\n",              // a body of the largest size, never sent
 		};
 		std::vector<int> slow;
 		std::vector<std::chrono::steady_clock::time_point> slowStart;

@@ -43,6 +43,10 @@
 // Server threads that read requests and write responses (hashing happens
 // elsewhere, see Response::defer).
 #define CPPHTTPLIB_IO_THREAD_COUNT 4
+// Most bytes an I/O thread reads from one connection in a turn. A client
+// that sends without a pause then goes to the back of the queue, behind the
+// other connections that have something to read.
+#define CPPHTTPLIB_READ_MAX_PER_TURN (64u * 1024u)
 // How long the server stops accepting after accept() ran out of file
 // descriptors or memory, before it tries again.
 #define CPPHTTPLIB_ACCEPT_BACKOFF_MSECOND 100
@@ -2424,9 +2428,9 @@ inline bool parse_request_line(const char *s, Request &req) {
 //  - header lines: at most CPPHTTPLIB_HEADER_MAX_LENGTH bytes each and
 //    CPPHTTPLIB_HEADER_MAX_COUNT of them, else 400
 //  - POST, PUT and PATCH bodies: Content-Length or Transfer-Encoding:
-//    chunked, at most payload_max_length bytes of content, else 413. A
-//    declared length over the limit is read and discarded before the 413,
-//    so the client can read the answer.
+//    chunked, at most payload_max_length bytes of content, else 413. New: a
+//    declared length over the limit is a 413 at once; the body is not read
+//    (it used to be read and discarded first, however long it was).
 //  - new: both Transfer-Encoding and Content-Length is a 400 (RFC 9112
 //    section 6.1: the framing is ambiguous, a request smuggled in the body
 //    must not be served)
@@ -2468,7 +2472,6 @@ public:
   // sent). `buffered` tells whether unparsed bytes of it are waiting.
   int status_at_end_of_stream(bool buffered) const {
     if (!started() && !buffered) { return 0; }
-    if (state_ == Discard) { return 413; }
     return uri_too_long_ ? 414 : 400;
   }
 
@@ -2529,14 +2532,6 @@ public:
         state_ = ChunkDataEnd;
         break;
       }
-      case Discard: {
-        if (avail == 0) { return NeedMore; }
-        auto n = static_cast<size_t>(std::min<uint64_t>(avail, remaining_));
-        consume(pos, n);
-        remaining_ -= n;
-        if (remaining_ > 0) { return NeedMore; }
-        return fail(413);
-      }
       case ChunkSize: {
         auto line = find_line(p, avail, CPPHTTPLIB_CHUNK_LINE_MAX_LENGTH, len);
         if (line == LineIncomplete) { return NeedMore; }
@@ -2580,7 +2575,6 @@ private:
     RequestLine,
     Headers,
     Body,
-    Discard,
     ChunkSize,
     ChunkData,
     ChunkDataEnd,
@@ -2650,11 +2644,8 @@ private:
       return NeedMore;
     }
     if (!length) { return fail(411); }
+    if (len > payload_max_length) { return fail(413); }
     remaining_ = len;
-    if (len > payload_max_length) {
-      state_ = Discard;
-      return NeedMore;
-    }
     if (len == 0) { return complete(); }
     req.body.reserve(static_cast<size_t>(len));
     state_ = Body;
@@ -2665,8 +2656,7 @@ private:
   int status_;
   bool uri_too_long_;
   size_t header_lines_;
-  // Body bytes still to come: of the body, of the current chunk, or to
-  // discard.
+  // Body bytes still to come: of the body, or of the current chunk.
   uint64_t remaining_;
   // Body bytes received so far (chunked).
   uint64_t received_;
@@ -3684,13 +3674,14 @@ inline void Server::serve(detail::ServerConnection *conn) {
   try {
     auto &parser = conn->parser;
     char buf[16384];
+    size_t read_this_turn = 0;
     for (;;) {
+      auto now = std::chrono::steady_clock::now();
       if (!conn->request_started &&
           (parser.started() || conn->has_buffered_input())) {
         conn->request_started = true;
         conn->request_deadline =
-            std::chrono::steady_clock::now() +
-            std::chrono::seconds(CPPHTTPLIB_READ_TIMEOUT_SECOND) +
+            now + std::chrono::seconds(CPPHTTPLIB_READ_TIMEOUT_SECOND) +
             std::chrono::microseconds(CPPHTTPLIB_READ_TIMEOUT_USECOND);
       }
       auto result = parser.parse(conn->in.data(), conn->in.size(),
@@ -3719,14 +3710,27 @@ inline void Server::serve(detail::ServerConnection *conn) {
         }
         break;
       }
+      // The deadline holds however fast the client sends: a connection
+      // that always has more to read never gets back to the poller, where
+      // parked connections expire.
+      if (conn->request_started && now >= conn->request_deadline) {
+        close_connection(conn);
+        return;
+      }
       // Keep only the unparsed bytes, then take whatever has arrived.
       if (conn->in_pos > 0) {
         conn->in.erase(0, conn->in_pos);
         conn->in_pos = 0;
       }
+      if (read_this_turn >= CPPHTTPLIB_READ_MAX_PER_TURN) {
+        // Let the other connections have their turn first.
+        make_readable(conn);
+        return;
+      }
       auto n = recv(conn->sock, buf, sizeof(buf), 0);
       if (n > 0) {
         conn->in.append(buf, static_cast<size_t>(n));
+        read_this_turn += static_cast<size_t>(n);
         continue;
       }
       if (n == 0) {

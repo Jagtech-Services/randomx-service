@@ -5,14 +5,14 @@
 The service speaks HTTP/1.1 with keep-alive. A connection stays open for up to 5 seconds without a request and for up to 5000 requests; send `Connection: close` to close it after a response. Any number of connections may be open at once: they hold no thread while idle, while a request is still arriving or while a response waits for the client to read it. Hash requests are computed by `threads` workers in the order they arrive.
 
 Deadlines:
-* a request must arrive in full within 5 seconds of its first byte, and the client must read each response in full within 5 seconds of when it is ready; otherwise the service closes the connection (without an answer, or with the rest of the response unsent)
+* a request must arrive in full within 5 seconds of its first byte, however fast the client keeps sending, and the client must read each response in full within 5 seconds of when it is ready; otherwise the service closes the connection (without an answer, or with the rest of the response unsent)
 * a `/hash` or `/batch` request that has waited at least 1 second and whose client has closed or reset its connection by the time a hash worker gets to it is not computed (the connection is closed; see `abandoned_requests` in `GET /info`). A client that keeps its connection open is answered however long its request waits, and so is a client that closed only its sending side right after its request
 
 Limits that apply to every request:
 * the request line (method, URI, version and the CRLF that ends it) may hold at most 256 bytes; otherwise `414 URI Too Long`
 * a header line may hold at most 8 KiB and a request at most 100 header fields; otherwise `400 Bad Request`
 * a request with a body (`POST`) must announce its length with `Content-Length` or send it chunked (`Transfer-Encoding: chunked`); otherwise `411 Length Required`
-* the request body may hold at most 20000 bytes either way; otherwise `413 Payload Too Large`
+* the request body may hold at most 20000 bytes either way; otherwise `413 Payload Too Large`. A `Content-Length` over the limit is answered at once, without reading the body
 * a malformed `Content-Length` or chunk size, a `Transfer-Encoding` other than `chunked`, or a request with both `Transfer-Encoding` and `Content-Length`, is a `400 Bad Request`
 * a `GET`, `HEAD`, `OPTIONS` or `DELETE` request has no body: one with `Transfer-Encoding`, or with a `Content-Length` other than 0, is a `400 Bad Request`
 

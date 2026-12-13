@@ -14,7 +14,7 @@ This is a fork of [tevador/randomx-service](https://github.com/tevador/randomx-s
 ### Connections and threads
 
 * One thread waits for network events (epoll on Linux, poll elsewhere) and accepts connections. An idle keep-alive connection costs no thread: it waits there until its next request arrives, for up to 5 seconds, and is closed after 5000 requests. So does a connection whose request is still arriving, or whose response the client is not reading yet: a request must arrive in full within 5 seconds of its first byte, and a response must be taken within 5 seconds, or the connection is closed.
-* Four I/O threads read requests from what has arrived and write responses as far as the socket takes them; they never wait for a client. `GET /info`, every error answer and `POST /seed` for a seed that is already held are answered right there.
+* Four I/O threads read requests from what has arrived and write responses as far as the socket takes them; they never wait for a client, and take at most 64 KiB from one connection before they serve the next one waiting. `GET /info`, every error answer and `POST /seed` for a seed that is already held are answered right there.
 * `-threads` hash workers, each with its own RandomX virtual machines, compute `/hash` and `/batch` requests first come, first served. A worker is busy only while it computes; it never waits for a client. A request that has waited at least a second and whose client has closed its connection (it timed out) is skipped instead of computed; `abandoned_requests` in `GET /info` counts these.
 * One builder thread builds seed slots, one at a time.
 
@@ -101,6 +101,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `slot_builds`: what is served while a slot builds, `/seed` requests joining a build, a failed build, and least-recently-used eviction;
 * `seed_being_built`: hashes for a seed that is being built are answered `403` or `422` at once and leave no connection behind, and a client that then sends the seed and retries gets its hash from a single build;
 * `http_hardening`: malformed, ambiguous and oversized requests (chunk sizes, `Content-Length`, `Transfer-Encoding`, long request lines and headers, bodies over 20000 bytes, empty inputs);
+* `oversized_bodies`: a declared body over 20000 bytes is a `413` at once, and clients that keep sending one are cut off without the body being read;
 * `request_smuggling`: a `GET`, `HEAD`, `OPTIONS` or `DELETE` with a body is a `400` and closes the connection, so a request hidden in that body is never served;
 * `fd_exhaustion`: running out of file descriptors;
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
