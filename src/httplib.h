@@ -131,6 +131,7 @@ typedef int socket_t;
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -903,9 +904,18 @@ template <class Fn> void split(const char *b, const char *e, char d, Fn fn) {
 // to store data. The call can set memory on stack for performance.
 class stream_line_reader {
 public:
-  stream_line_reader(Stream &strm, char *fixed_buffer, size_t fixed_buffer_size)
+  // max_line_length: getline() fails on a longer line (exceeded() then
+  // tells it apart from end of stream). The default is no limit.
+  stream_line_reader(Stream &strm, char *fixed_buffer, size_t fixed_buffer_size,
+                     size_t max_line_length =
+                         std::numeric_limits<size_t>::max())
       : strm_(strm), fixed_buffer_(fixed_buffer),
-        fixed_buffer_size_(fixed_buffer_size) {}
+        fixed_buffer_size_(fixed_buffer_size), fixed_buffer_used_size_(0),
+        max_line_length_(max_line_length), exceeded_(false) {
+    fixed_buffer_[0] = '\0';
+  }
+
+  bool exceeded() const { return exceeded_; }
 
   const char *ptr() const {
     if (glowable_buffer_.empty()) {
@@ -925,6 +935,7 @@ public:
 
   bool getline() {
     fixed_buffer_used_size_ = 0;
+    fixed_buffer_[0] = '\0';
     glowable_buffer_.clear();
 
     for (size_t i = 0;; i++) {
@@ -939,6 +950,11 @@ public:
         } else {
           break;
         }
+      }
+
+      if (i >= max_line_length_) {
+        exceeded_ = true;
+        return false;
       }
 
       append(byte);
@@ -967,6 +983,8 @@ private:
   char *fixed_buffer_;
   const size_t fixed_buffer_size_;
   size_t fixed_buffer_used_size_;
+  const size_t max_line_length_;
+  bool exceeded_;
   std::string glowable_buffer_;
 };
 
@@ -1425,34 +1443,73 @@ inline bool read_content_without_length(Stream &strm, ContentReceiverCore out) {
   return true;
 }
 
+// Parses a chunk-size line: hex digits, optionally followed by chunk
+// extensions (";name=value"), then CRLF. Returns false for anything else,
+// including a size that does not fit in 64 bits; never throws.
+inline bool parse_chunk_size(const char *line, size_t len, uint64_t &size) {
+  size_t i = 0;
+  uint64_t value = 0;
+  for (; i < len; ++i) {
+    auto c = line[i];
+    int digit;
+    if (c >= '0' && c <= '9') {
+      digit = c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+      digit = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+      digit = c - 'A' + 10;
+    } else {
+      break;
+    }
+    if (value > (std::numeric_limits<uint64_t>::max() >> 4)) { return false; }
+    value = (value << 4) | static_cast<uint64_t>(digit);
+  }
+  if (i == 0) { return false; }
+  while (i < len && (line[i] == ' ' || line[i] == '\t')) {
+    ++i;
+  }
+  if (i < len && line[i] == ';') {
+    while (i < len && line[i] != '\r') {
+      ++i;
+    }
+  }
+  if (len - i != 2 || line[i] != '\r' || line[i + 1] != '\n') { return false; }
+  size = value;
+  return true;
+}
+
+// Chunk-size and other lines in a chunked body longer than this are
+// malformed.
+#define CPPHTTPLIB_CHUNK_LINE_MAX_LENGTH 1024
+
 inline bool read_content_chunked(Stream &strm, ContentReceiverCore out) {
   const auto bufsiz = 16;
   char buf[bufsiz];
 
-  stream_line_reader reader(strm, buf, bufsiz);
+  stream_line_reader reader(strm, buf, bufsiz, CPPHTTPLIB_CHUNK_LINE_MAX_LENGTH);
 
-  if (!reader.getline()) { return false; }
-
-  auto chunk_len = std::stoi(reader.ptr(), 0, 16);
+  uint64_t chunk_len = 0;
+  if (!reader.getline() ||
+      !parse_chunk_size(reader.ptr(), reader.size(), chunk_len)) {
+    return false;
+  }
 
   while (chunk_len > 0) {
     if (!read_content_with_length(strm, chunk_len, nullptr, out)) {
       return false;
     }
 
-    if (!reader.getline()) { return false; }
+    // The CRLF that ends the chunk's data.
+    if (!reader.getline() || strcmp(reader.ptr(), "\r\n")) { return false; }
 
-    if (strcmp(reader.ptr(), "\r\n")) { break; }
-
-    if (!reader.getline()) { return false; }
-
-    chunk_len = std::stoi(reader.ptr(), 0, 16);
+    if (!reader.getline() ||
+        !parse_chunk_size(reader.ptr(), reader.size(), chunk_len)) {
+      return false;
+    }
   }
 
-  if (chunk_len == 0) {
-    // Reader terminator after chunks
-    if (!reader.getline() || strcmp(reader.ptr(), "\r\n")) return false;
-  }
+  // The CRLF after the last (empty) chunk.
+  if (!reader.getline() || strcmp(reader.ptr(), "\r\n")) { return false; }
 
   return true;
 }
@@ -1460,6 +1517,30 @@ inline bool read_content_chunked(Stream &strm, ContentReceiverCore out) {
 inline bool is_chunked_transfer_encoding(const Headers &headers) {
   return !strcasecmp(get_header_value(headers, "Transfer-Encoding", 0, ""),
                      "chunked");
+}
+
+// Every Content-Length header of a message: one or more equal decimal
+// numbers that fit in 64 bits. Never throws.
+inline bool parse_content_length(const Headers &headers, uint64_t &len) {
+  auto range = headers.equal_range("Content-Length");
+  bool found = false;
+  for (auto it = range.first; it != range.second; ++it) {
+    const auto &text = it->second;
+    if (text.empty()) { return false; }
+    uint64_t value = 0;
+    for (auto c : text) {
+      if (c < '0' || c > '9') { return false; }
+      auto digit = static_cast<uint64_t>(c - '0');
+      if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10) {
+        return false;
+      }
+      value = value * 10 + digit;
+    }
+    if (found && value != len) { return false; }
+    len = value;
+    found = true;
+  }
+  return found;
 }
 
 template <typename T>
@@ -1494,12 +1575,24 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
   auto ret = true;
   auto exceed_payload_max_length = false;
 
-  if (is_chunked_transfer_encoding(x.headers)) {
+  uint64_t len = 0;
+  if (has_header(x.headers, "Transfer-Encoding")) {
+    // The only transfer coding this server reads is chunked; a body in
+    // any other coding cannot be delimited, so the request is malformed.
+    if (x.get_header_value_count("Transfer-Encoding") != 1 ||
+        !is_chunked_transfer_encoding(x.headers)) {
+      status = 400;
+      return false;
+    }
     ret = read_content_chunked(strm, out);
   } else if (!has_header(x.headers, "Content-Length")) {
     ret = read_content_without_length(strm, out);
+  } else if (!parse_content_length(x.headers, len)) {
+    // Not a decimal number, out of range, or several that disagree:
+    // where the body ends is unknown.
+    status = 400;
+    return false;
   } else {
-    auto len = get_header_value_uint64(x.headers, "Content-Length", 0);
     if (len > payload_max_length) {
       exceed_payload_max_length = true;
       skip_content_with_length(strm, len);

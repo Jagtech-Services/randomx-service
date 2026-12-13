@@ -1,0 +1,147 @@
+/*
+Copyright (c) 2026, Jagtech Services
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+	* Redistributions of source code must retain the above copyright
+	  notice, this list of conditions and the following disclaimer.
+	* Redistributions in binary form must reproduce the above copyright
+	  notice, this list of conditions and the following disclaimer in the
+	  documentation and/or other materials provided with the distribution.
+	* Neither the name of the copyright holder nor the
+	  names of its contributors may be used to endorse or promote products
+	  derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+
+// Malformed or oversized requests are answered with an error status and
+// never take the service down. Each case is checked by sending raw bytes
+// and then confirming the service still answers GET /info and hashes.
+//
+// Ported from the reproducers of the production readiness review.
+
+#include "test_support.h"
+
+#include <iostream>
+#include <string>
+
+using namespace testsupport;
+
+namespace {
+
+	int port = 0;
+
+	// The service still answers, and still hashes correctly.
+	void expectAlive(const std::string& after) {
+		Response info = oneShot(port, httpGet("/info", false), 30);
+		check(info.status == 200, "GET /info after " + after + ": status " + std::to_string(info.status));
+		Response hash = oneShot(port, hashRequest(kKeyA), 30);
+		check(hash.status == 200 && hash.body == kHashA, "hash after " + after + ": status " + std::to_string(hash.status));
+	}
+
+	void expectStatus(const std::string& request, int want, const std::string& what) {
+		Response res = oneShot(port, request, 30);
+		check(res.status == want, what + ": status " + std::to_string(res.status) + ", want " + std::to_string(want));
+		expectAlive(what);
+	}
+
+	std::string chunkedHead(const std::string& path = "/hash") {
+		return "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+	}
+
+	std::string hexSize(size_t n) {
+		static const char* digits = "0123456789abcdef";
+		std::string out;
+		do {
+			out.insert(out.begin(), digits[n & 15]);
+			n >>= 4;
+		} while (n != 0);
+		return out;
+	}
+
+	std::string chunk(const std::string& data) {
+		return hexSize(data.size()) + "\r\n" + data + "\r\n";
+	}
+
+	std::string postWithLength(const std::string& length, const std::string& body) {
+		return "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nContent-Length: " + length + "\r\nConnection: close\r\n\r\n" + body;
+	}
+
+	void chunkedBodies() {
+		const std::string input = kInput;
+		// A well-formed chunked body is read and hashed.
+		{
+			Response res = oneShot(port, chunkedHead() + chunk(input.substr(0, 10)) + chunk(input.substr(10)) + "0\r\n\r\n", 30);
+			check(res.status == 200 && res.body == kHashA, "chunked body: status " + std::to_string(res.status) + ", body " + res.body);
+		}
+		// A chunk-size line with an extension is still well formed.
+		{
+			Response res = oneShot(port, chunkedHead() + hexSize(input.size()) + ";name=value\r\n" + input + "\r\n0\r\n\r\n", 30);
+			check(res.status == 200 && res.body == kHashA, "chunked body with a chunk extension: status " + std::to_string(res.status));
+		}
+		// Used to throw std::invalid_argument from std::stoi and abort.
+		expectStatus(chunkedHead() + "zz\r\nabc\r\n0\r\n\r\n", 400, "chunk size 'zz'");
+		expectStatus(chunkedHead() + "\r\n", 400, "empty chunk size");
+		expectStatus(chunkedHead() + "-1\r\n", 400, "chunk size '-1'");
+		expectStatus(chunkedHead() + "12zz\r\n", 400, "chunk size '12zz'");
+		// Used to throw std::out_of_range.
+		expectStatus(chunkedHead() + "fffffffffffffffffffff\r\n", 400, "chunk size beyond 64 bits");
+		expectStatus(chunkedHead() + "3\r\nabcX\r\n0\r\n\r\n", 400, "chunk without its CRLF");
+		expectStatus(chunkedHead() + std::string(4096, '1') + "\r\n", 400, "overlong chunk-size line");
+		expectStatus("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"Transfer-Encoding: gzip\r\nConnection: close\r\n\r\nabc", 400, "unsupported transfer coding");
+	}
+
+	void contentLengths() {
+		expectStatus(postWithLength("abc", "abc"), 400, "Content-Length 'abc'");
+		expectStatus(postWithLength("-1", "abc"), 400, "Content-Length '-1'");
+		expectStatus(postWithLength("3x", "abc"), 400, "Content-Length '3x'");
+		expectStatus(postWithLength("99999999999999999999999", "abc"), 400, "Content-Length beyond 64 bits");
+		{
+			std::string request = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+				"Content-Length: 3\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
+			expectStatus(request, 400, "two different Content-Length headers");
+		}
+		// Unchanged: a declared length over 20000 bytes is a 413.
+		expectStatus(postWithLength("30000", std::string(30000, 'x')), 413, "Content-Length 30000");
+		Response res = oneShot(port, postWithLength(std::to_string(std::string(kInput).size()), kInput), 30);
+		check(res.status == 200 && res.body == kHashA, "Content-Length body: status " + std::to_string(res.status));
+	}
+
+}
+
+int main() {
+	startWatchdog(240, "http_hardening");
+	Server server(pickPort(44000), 2, lightFlags(), 1);
+	if (!server.start()) {
+		std::cerr << "FAIL: server never came up" << std::endl;
+		return 2;
+	}
+	port = server.port();
+	check(oneShot(port, seedRequest(kKeyA)).status == 204, "POST /seed A");
+
+	chunkedBodies();
+	contentLengths();
+
+	server.stop();
+	if (failures() != 0) {
+		std::cerr << "FAIL: " << failures() << " check(s) failed" << std::endl;
+		return 1;
+	}
+	std::cout << "PASS" << std::endl;
+	return 0;
+}
