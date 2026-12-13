@@ -122,20 +122,27 @@ namespace {
 		check(res.status == 200 && res.body == kHashA, "Content-Length body: status " + std::to_string(res.status));
 	}
 
-	// Sends a body without Content-Length and closes the sending side, so
-	// the server sees where it ends.
-	Response postWithoutLength(const std::string& body) {
+	// A POST without Content-Length or Transfer-Encoding. With halfClose the
+	// client closes its sending side after the body, as a client relying on
+	// that to end its body would.
+	Response postWithoutLength(const std::string& body, bool halfClose, long long& ms) {
 		RawConn conn;
 		if (!conn.open(port, 30)) {
 			return Response();
 		}
 		std::string request = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
-			"RandomX-Seed: " + toHex(kKeyA) + "\r\nConnection: close\r\n\r\n" + body;
-		if (!conn.send(request)) {
-			return Response();
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\n\r\n" + body;
+		auto start = std::chrono::steady_clock::now();
+		conn.send(request);
+		if (halfClose) {
+			shutdown(conn.fd(), SHUT_WR);
 		}
-		shutdown(conn.fd(), SHUT_WR);
-		return conn.read();
+		Response res = conn.read();
+		ms = millisSince(start);
+		if (res.status != -1) {
+			check(conn.peerClosed(2000), "the connection is closed after a request without a length");
+		}
+		return res;
 	}
 
 	void bodyLimits() {
@@ -159,15 +166,40 @@ namespace {
 			Response res = oneShot(port, chunkedHead() + body + "0\r\n\r\n", 30);
 			check(res.status == 200 && res.body.size() == 64, "chunked body of exactly 20000 bytes: status " + std::to_string(res.status));
 		}
-		{
-			Response res = postWithoutLength(std::string(30000, 'x'));
-			check(res.status == 413, "body of 30000 bytes without Content-Length: status " + std::to_string(res.status));
-			expectAlive("body of 30000 bytes without Content-Length");
+		// Without Content-Length or Transfer-Encoding a body cannot be
+		// delimited: 411 at once. Such bodies used to be read until the
+		// client closed its side, holding an I/O thread for up to 5 s (then a
+		// 400) when it did not.
+		const char* const cases[] = { "", "small body", "body of 30000 bytes" };
+		const std::string bodies[] = { std::string(), std::string(kInput), std::string(30000, 'x') };
+		for (int i = 0; i < 3; ++i) {
+			for (int halfClose = 0; halfClose < 2; ++halfClose) {
+				long long ms = 0;
+				Response res = postWithoutLength(bodies[i], halfClose != 0, ms);
+				std::string what = std::string(i == 0 ? "no body" : cases[i]) + " without Content-Length" +
+					(halfClose ? ", sending side closed" : "");
+				check(res.status == 411 && ms < 2000, what + ": status " + std::to_string(res.status) + " after " +
+					std::to_string(ms) + " ms");
+			}
 		}
-		{
-			Response res = postWithoutLength(kInput);
-			check(res.status == 200 && res.body == kHashA, "small body without Content-Length: status " + std::to_string(res.status));
-		}
+		expectAlive("bodies without Content-Length");
+	}
+
+	// RFC 9112 section 6.1: a request with both Transfer-Encoding and
+	// Content-Length is ambiguous, and whatever a proxy that frames by
+	// Content-Length forwards after it must not be served as a request.
+	void ambiguousFraming() {
+		std::string head = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nTransfer-Encoding: chunked\r\n";
+		std::string smuggled = "GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		std::string body = "0\r\n\r\n" + smuggled;
+		RawConn conn;
+		check(conn.open(port, 10), "connect for TE+CL");
+		Response res = conn.request(head + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+		check(res.status == 400, "Transfer-Encoding and Content-Length: status " + std::to_string(res.status));
+		Response next = conn.read();
+		check(next.status == -1, "the request in the body is not served: status " + std::to_string(next.status));
+		expectAlive("Transfer-Encoding and Content-Length");
 	}
 
 	// Empty inputs are valid RandomX inputs. They used to reach memcpy with
@@ -238,8 +270,17 @@ namespace {
 			check(res.status == 200 && res.body == kHashA, "headers without spaces, in lower case, with an empty one: status " +
 				std::to_string(res.status));
 		}
-		// Unchanged: a URI over 256 bytes is a 414; a request line too
-		// long to read at all is a 414 too.
+		// Unchanged: the request line ("GET <target> HTTP/1.1" and its CRLF)
+		// may hold 256 bytes; a longer one is a 414, and so is one too long
+		// to read at all.
+		{
+			std::string target = "/info?p=" + std::string(233, 'a');
+			std::string line = "GET " + target + " HTTP/1.1\r\n";
+			check(line.size() == 256, "request line of 256 bytes");
+			Response res = oneShot(port, httpGet(target, false), 30);
+			check(res.status == 200, "request line of 256 bytes: status " + std::to_string(res.status));
+			expectStatus(httpGet(target + "a", false), 414, "request line of 257 bytes");
+		}
 		expectStatus(httpGet("/" + std::string(1000, 'a'), false), 414, "URI of 1000 bytes");
 		expectStatus(httpGet("/" + std::string(100000, 'a'), false), 414, "URI of 100000 bytes");
 	}
@@ -260,6 +301,7 @@ int main() {
 	chunkedBodies();
 	contentLengths();
 	bodyLimits();
+	ambiguousFraming();
 	headerLimits();
 
 	server.stop();

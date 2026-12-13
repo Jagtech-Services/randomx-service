@@ -44,6 +44,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -257,7 +258,8 @@ namespace testsupport {
 		}
 
 		// True once the server has closed the connection (end of stream
-		// without data within timeoutMs).
+		// without data within timeoutMs). A server that closes with bytes of
+		// ours still unread resets the connection instead, which counts too.
 		bool peerClosed(int timeoutMs) {
 			timeval tv;
 			tv.tv_sec = timeoutMs / 1000;
@@ -265,7 +267,7 @@ namespace testsupport {
 			setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 			char c;
 			ssize_t n = ::recv(fd_, &c, 1, 0);
-			return n == 0;
+			return n == 0 || (n < 0 && errno == ECONNRESET);
 		}
 
 	private:

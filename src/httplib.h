@@ -379,15 +379,22 @@ class Poller;
 
 // HTTP/1.1 server.
 //
-// Connections and request handling are decoupled. The thread that calls
-// listen() accepts connections and waits until one of them becomes readable:
-// idle keep-alive connections are parked there (epoll on Linux, poll()
-// elsewhere) and cost no thread. A connection that becomes readable is handed
-// to one of a small pool of I/O threads, which reads one request, runs its
-// handler, writes the response and then parks the connection again (or closes
-// it). Readable connections are served in the order they became readable, one
-// request per turn, so no number of busy keep-alive connections can starve
-// another one.
+// Connections and request handling are decoupled, and no thread ever waits
+// for a client. The thread that calls listen() accepts connections and waits
+// until one of them is ready: connections are parked there (epoll on Linux,
+// poll() elsewhere) and cost no thread while they wait for their next
+// request, for the rest of a request, or for room to send a response. A
+// connection that becomes ready is handed to one of a small pool of I/O
+// threads, which takes the bytes that have arrived without waiting for more
+// (see RequestParser), runs the handler once a request is complete, and
+// sends what the socket takes of the response. Whatever is still missing,
+// the connection is parked again with a deadline: 5 s for the next request on
+// a keep-alive connection (CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND), 5 s for a
+// request from its first byte (CPPHTTPLIB_READ_TIMEOUT_SECOND) and 5 s for
+// a response (CPPHTTPLIB_WRITE_TIMEOUT_SECOND). A connection whose deadline
+// passes is closed. Ready connections are served in the order they became
+// ready, one request per turn, so no number of busy or slow connections can
+// starve another one.
 //
 // A handler that has to wait for work done elsewhere calls Response::defer()
 // instead of blocking its I/O thread. The connection then waits without a
@@ -444,12 +451,15 @@ private:
   bool accept_connections();
   void io_thread();
   void serve(detail::ServerConnection *conn);
-  bool read_request(detail::ServerExchange &ex);
+  void handle(detail::ServerConnection *conn, int status);
   void finish(detail::ServerExchange &ex);
+  void send_and_continue(detail::ServerConnection *conn);
   void complete(std::shared_ptr<detail::ServerExchange> ex);
-  void park(detail::ServerConnection *conn);
+  void park(detail::ServerConnection *conn, bool output,
+            std::chrono::steady_clock::time_point deadline);
+  void park_for_request(detail::ServerConnection *conn);
   void make_readable(detail::ServerConnection *conn);
-  void expire_idle_connections();
+  void expire_parked_connections();
   void close_connection(detail::ServerConnection *conn);
   int next_timeout_ms();
   void log_error(const std::string &message);
@@ -458,7 +468,6 @@ private:
   bool handle_file_request(Request &req, Response &res);
   bool dispatch_request(Request &req, Response &res, Handlers &handlers);
 
-  bool parse_request_line(const char *s, Request &req);
   bool write_response(Stream &strm, bool last_connection, const Request &req,
                       Response &res);
   bool write_content_with_provider(Stream &strm, const Request &req,
@@ -474,13 +483,16 @@ private:
   std::atomic<socket_t> svr_sock_;
   std::unique_ptr<detail::Poller> poller_;
 
-  // Parked (idle keep-alive) connections, longest idle first. A connection
-  // is in this list exactly while it is armed in the poller.
-  std::mutex idle_mutex_;
-  std::list<detail::ServerConnection *> idle_;
+  // Parked connections by deadline, earliest first. A connection is in
+  // this map exactly while it is armed in the poller.
+  std::mutex park_mutex_;
+  std::multimap<std::chrono::steady_clock::time_point,
+                detail::ServerConnection *>
+      parked_;
 
   // Work for the I/O threads: completed deferred responses, which are
-  // written first, then connections that became readable, oldest first.
+  // written first, then connections that became ready (readable, or
+  // writable while a response waits), oldest first.
   std::mutex work_mutex_;
   std::condition_variable work_cond_;
   bool io_running_;
@@ -2367,86 +2379,331 @@ inline bool is_interrupted(int err) {
 #endif
 }
 
-// Waits until sock is ready for `events` (POLLIN or POLLOUT) or `deadline`
-// passes. Returns false on timeout.
-inline bool wait_socket(socket_t sock, short events,
-                        std::chrono::steady_clock::time_point deadline) {
-  for (;;) {
-    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now())
-                    .count();
-    if (left <= 0) { return false; }
-    struct pollfd pfd;
-    pfd.fd = sock;
-    pfd.events = events;
-    pfd.revents = 0;
-    auto ret = poll(&pfd, 1, static_cast<int>(std::min<long long>(left, 1000)));
-    if (ret > 0) { return true; }
-    if (ret < 0 && !is_interrupted(socket_error())) { return false; }
+// The request line, for example "POST /hash HTTP/1.1\r\n".
+inline bool parse_request_line(const char *s, Request &req) {
+  static std::regex re("(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) "
+                       "(([^?]+)(?:\\?(.+?))?) (HTTP/1\\.[01])\r\n");
+
+  std::cmatch m;
+  if (std::regex_match(s, m, re)) {
+    req.version = std::string(m[5]);
+    req.method = std::string(m[1]);
+    req.target = std::string(m[2]);
+    req.path = detail::decode_url(m[3]);
+
+    // Parse query text
+    auto len = std::distance(m[4].first, m[4].second);
+    if (len > 0) { detail::parse_query_text(m[4], req.params); }
+
+    return true;
   }
+
+  return false;
 }
+
+// Reads one request incrementally, from whatever bytes have arrived so far.
+// The server's I/O threads never wait for a client: they hand every byte
+// they have to parse(), and if the request is not complete yet, the
+// connection goes back to the poller with what has been parsed so far,
+// until more bytes arrive or the request's deadline passes. Every limit is
+// checked as soon as the bytes that break it are there.
+//
+// The limits and answers are those of the blocking reader this replaces
+// (read_headers and read_content, still used by the client), except where
+// noted:
+//  - request line: at most CPPHTTPLIB_REQUEST_URI_MAX_LENGTH bytes with its
+//    CRLF, else 414 once the headers are read; a line with no LF in its
+//    first CPPHTTPLIB_HEADER_MAX_LENGTH bytes is a 414 at once
+//  - header lines: at most CPPHTTPLIB_HEADER_MAX_LENGTH bytes each and
+//    CPPHTTPLIB_HEADER_MAX_COUNT of them, else 400
+//  - POST, PUT and PATCH bodies: Content-Length or Transfer-Encoding:
+//    chunked, at most payload_max_length bytes of content, else 413. A
+//    declared length over the limit is read and discarded before the 413,
+//    so the client can read the answer.
+//  - new: both Transfer-Encoding and Content-Length is a 400 (RFC 9112
+//    section 6.1: the framing is ambiguous, a request smuggled in the body
+//    must not be served)
+//  - new: neither is a 411 Length Required. RFC 9112 gives such a request an
+//    empty body; every POST of this service needs one, and taking what
+//    follows as the next request would turn a client's body into a bogus
+//    request. It used to be read until the client closed its side, holding
+//    an I/O thread for up to 5 s.
+// Every failure closes the connection after the answer.
+class RequestParser {
+public:
+  enum Result { NeedMore, Complete, Failed };
+
+  RequestParser() { reset(); }
+
+  void reset() {
+    req = Request();
+    state_ = RequestLine;
+    status_ = -1;
+    uri_too_long_ = false;
+    header_lines_ = 0;
+    remaining_ = 0;
+    received_ = 0;
+    consumed_ = 0;
+  }
+
+  // The status to answer after Failed.
+  int status() const { return status_; }
+
+  // Whether any byte of this request has been consumed.
+  bool started() const { return consumed_ > 0; }
+
+  // The client closed its side before the request was complete: the status
+  // to answer, or 0 to close without answering (nothing of a request was
+  // sent). `buffered` tells whether unparsed bytes of it are waiting.
+  int status_at_end_of_stream(bool buffered) const {
+    if (!started() && !buffered) { return 0; }
+    if (state_ == Discard) { return 413; }
+    return uri_too_long_ ? 414 : 400;
+  }
+
+  // Consumes what it can of data[pos, size), advancing pos.
+  Result parse(const char *data, size_t size, size_t &pos,
+               size_t payload_max_length) {
+    for (;;) {
+      const char *p = data + pos;
+      size_t avail = size - pos;
+      size_t len = 0;
+      switch (state_) {
+      case RequestLine: {
+        auto line = find_line(p, avail, CPPHTTPLIB_HEADER_MAX_LENGTH, len);
+        if (line == LineIncomplete) { return NeedMore; }
+        if (line == LineTooLong) { return fail(414); }
+        consume(pos, len);
+        if (len > CPPHTTPLIB_REQUEST_URI_MAX_LENGTH) {
+          // Answered once the headers have been read (and ignored).
+          uri_too_long_ = true;
+        } else {
+          std::string text(p, len);
+          if (!parse_request_line(text.c_str(), req)) { return fail(400); }
+        }
+        state_ = Headers;
+        break;
+      }
+      case Headers: {
+        auto line = find_line(p, avail, CPPHTTPLIB_HEADER_MAX_LENGTH, len);
+        if (line == LineIncomplete) { return NeedMore; }
+        if (line == LineTooLong) { return fail(uri_too_long_ ? 414 : 400); }
+        consume(pos, len);
+        if (len == 2 && p[0] == '\r') {
+          if (uri_too_long_) { return fail(414); }
+          auto result = start_body(payload_max_length);
+          if (result != NeedMore) { return result; }
+          break;
+        }
+        if (header_lines_ >= CPPHTTPLIB_HEADER_MAX_COUNT) {
+          return fail(uri_too_long_ ? 414 : 400);
+        }
+        ++header_lines_;
+        std::string key, val;
+        if (!uri_too_long_ && parse_header_line(p, len, key, val)) {
+          req.headers.emplace(std::move(key), std::move(val));
+        }
+        break;
+      }
+      case Body:
+      case ChunkData: {
+        if (avail == 0) { return NeedMore; }
+        auto n = static_cast<size_t>(std::min<uint64_t>(avail, remaining_));
+        req.body.append(p, n);
+        consume(pos, n);
+        received_ += n;
+        remaining_ -= n;
+        if (remaining_ > 0) { return NeedMore; }
+        if (state_ == Body) { return complete(); }
+        state_ = ChunkDataEnd;
+        break;
+      }
+      case Discard: {
+        if (avail == 0) { return NeedMore; }
+        auto n = static_cast<size_t>(std::min<uint64_t>(avail, remaining_));
+        consume(pos, n);
+        remaining_ -= n;
+        if (remaining_ > 0) { return NeedMore; }
+        return fail(413);
+      }
+      case ChunkSize: {
+        auto line = find_line(p, avail, CPPHTTPLIB_CHUNK_LINE_MAX_LENGTH, len);
+        if (line == LineIncomplete) { return NeedMore; }
+        if (line == LineTooLong) { return fail(400); }
+        consume(pos, len);
+        uint64_t chunk_len = 0;
+        if (!parse_chunk_size(p, len, chunk_len)) { return fail(400); }
+        if (chunk_len == 0) {
+          state_ = LastChunkEnd;
+        } else if (chunk_len > payload_max_length - received_) {
+          return fail(413);
+        } else {
+          remaining_ = chunk_len;
+          state_ = ChunkData;
+        }
+        break;
+      }
+      case ChunkDataEnd:
+      case LastChunkEnd: {
+        // Exactly CRLF: after a chunk's data, and after the last (empty)
+        // chunk, where trailer fields are not accepted.
+        if (avail == 0) { return NeedMore; }
+        if (p[0] != '\r') { return fail(400); }
+        if (avail == 1) { return NeedMore; }
+        if (p[1] != '\n') { return fail(400); }
+        consume(pos, 2);
+        if (state_ == LastChunkEnd) { return complete(); }
+        state_ = ChunkSize;
+        break;
+      }
+      case Done: return Complete;
+      }
+    }
+  }
+
+  // The request being read; complete after Complete.
+  Request req;
+
+private:
+  enum State {
+    RequestLine,
+    Headers,
+    Body,
+    Discard,
+    ChunkSize,
+    ChunkData,
+    ChunkDataEnd,
+    LastChunkEnd,
+    Done
+  };
+  enum LineResult { LineFound, LineIncomplete, LineTooLong };
+
+  // A line ends at its LF, which must be within the first max bytes.
+  static LineResult find_line(const char *p, size_t avail, size_t max,
+                              size_t &len) {
+    auto lf = static_cast<const char *>(memchr(p, '\n', std::min(avail, max)));
+    if (lf != nullptr) {
+      len = static_cast<size_t>(lf - p) + 1;
+      return LineFound;
+    }
+    return avail > max ? LineTooLong : LineIncomplete;
+  }
+
+  void consume(size_t &pos, size_t n) {
+    pos += n;
+    consumed_ += n;
+  }
+
+  Result complete() {
+    state_ = Done;
+    return Complete;
+  }
+
+  Result fail(int status) {
+    state_ = Done;
+    status_ = status;
+    return Failed;
+  }
+
+  // Called at the blank line that ends the headers.
+  Result start_body(size_t payload_max_length) {
+    if (req.method != "POST" && req.method != "PUT" && req.method != "PATCH") {
+      return complete();
+    }
+    if (req.get_header_value("Content-Encoding") == "gzip") { return fail(415); }
+    bool chunked = has_header(req.headers, "Transfer-Encoding");
+    bool length = has_header(req.headers, "Content-Length");
+    if (chunked) {
+      // The only transfer coding this server reads is chunked; a body in
+      // any other coding cannot be delimited.
+      if (length || req.get_header_value_count("Transfer-Encoding") != 1 ||
+          !is_chunked_transfer_encoding(req.headers)) {
+        return fail(400);
+      }
+      state_ = ChunkSize;
+      return NeedMore;
+    }
+    if (!length) { return fail(411); }
+    uint64_t len = 0;
+    if (!parse_content_length(req.headers, len)) {
+      // Not a decimal number, out of range, or several that disagree:
+      // where the body ends is unknown.
+      return fail(400);
+    }
+    remaining_ = len;
+    if (len > payload_max_length) {
+      state_ = Discard;
+      return NeedMore;
+    }
+    if (len == 0) { return complete(); }
+    req.body.reserve(static_cast<size_t>(len));
+    state_ = Body;
+    return NeedMore;
+  }
+
+  State state_;
+  int status_;
+  bool uri_too_long_;
+  size_t header_lines_;
+  // Body bytes still to come: of the body, of the current chunk, or to
+  // discard.
+  uint64_t remaining_;
+  // Body bytes received so far (chunked).
+  uint64_t received_;
+  size_t consumed_;
+};
 
 // One accepted connection. It has exactly one owner at a time: the poller
 // (while parked), the I/O work queue, the I/O thread serving it, or the
-// ServerExchange of a deferred response.
+// ServerExchange of a request being handled.
 struct ServerConnection {
   explicit ServerConnection(socket_t s)
-      : sock(s), in_pos(0), requests(0), registered(false), parked(false) {}
+      : sock(s), in_pos(0), out_pos(0), requests(0), registered(false),
+        end_of_stream(false), close_after_output(false),
+        request_started(false), parked(false) {}
 
   bool has_buffered_input() const { return in_pos < in.size(); }
+  bool has_pending_output() const { return out_pos < out.size(); }
 
   socket_t sock;
   std::string remote_addr;
-  // Received bytes that have not been consumed yet (a pipelined request).
+  // Received bytes that have not been parsed yet (the rest of a request,
+  // or a pipelined one).
   std::string in;
   size_t in_pos;
-  // Response bytes that have not been sent yet.
+  // A response, of which the first out_pos bytes have been sent.
   std::string out;
+  size_t out_pos;
   // Requests answered on this connection so far.
   size_t requests;
   // Whether the poller knows this socket.
   bool registered;
-  // Guarded by Server::idle_mutex_.
+  // The client has closed its sending side: no more bytes will come.
+  bool end_of_stream;
+  // Close once `out` has been sent.
+  bool close_after_output;
+  // The request being read.
+  RequestParser parser;
+  // Whether bytes of the request being read have arrived, and by when it
+  // must be complete.
+  bool request_started;
+  std::chrono::steady_clock::time_point request_deadline;
+  // By when `out` must have been sent.
+  std::chrono::steady_clock::time_point output_deadline;
+  // Guarded by Server::park_mutex_.
   bool parked;
-  std::list<ServerConnection *>::iterator idle_pos;
-  std::chrono::steady_clock::time_point idle_since;
+  std::multimap<std::chrono::steady_clock::time_point,
+                ServerConnection *>::iterator park_pos;
 };
 
-// Reads a request from a connection's buffer and socket, and collects the
-// response in the connection's output buffer (sent in one go by
-// flush_output). Every read gives up at `deadline`, so a client that sends
-// its request slowly cannot hold an I/O thread for longer than that.
-class ConnectionStream : public Stream {
+// Collects a response in the connection's output buffer; send_output sends
+// it.
+class OutputStream : public Stream {
 public:
-  ConnectionStream(ServerConnection &conn,
-                   std::chrono::steady_clock::time_point deadline)
-      : conn_(conn), deadline_(deadline) {}
-  virtual ~ConnectionStream() {}
+  explicit OutputStream(ServerConnection &conn) : conn_(conn) {}
+  virtual ~OutputStream() {}
 
-  virtual int read(char *ptr, size_t size) {
-    if (!conn_.has_buffered_input()) {
-      conn_.in.clear();
-      conn_.in_pos = 0;
-      char buf[16384];
-      for (;;) {
-        auto n = recv(conn_.sock, buf, sizeof(buf), 0);
-        if (n > 0) {
-          conn_.in.assign(buf, static_cast<size_t>(n));
-          break;
-        }
-        if (n == 0) { return 0; }
-        auto err = socket_error();
-        if (is_interrupted(err)) { continue; }
-        if (!is_would_block(err) || !wait_socket(conn_.sock, POLLIN, deadline_)) {
-          return -1;
-        }
-      }
-    }
-    auto n = std::min(size, conn_.in.size() - conn_.in_pos);
-    memcpy(ptr, conn_.in.data() + conn_.in_pos, n);
-    conn_.in_pos += n;
-    return static_cast<int>(n);
-  }
+  virtual int read(char *, size_t) { return -1; }
 
   virtual int write(const char *ptr, size_t size) {
     conn_.out.append(ptr, size);
@@ -2461,44 +2718,56 @@ public:
 
 private:
   ServerConnection &conn_;
-  std::chrono::steady_clock::time_point deadline_;
 };
 
-// Sends the connection's output buffer. Returns false if the peer is gone or
-// does not take the data before `deadline`.
-inline bool flush_output(ServerConnection &conn,
-                         std::chrono::steady_clock::time_point deadline) {
+enum class SendResult { Sent, WouldBlock, Failed };
+
+// Sends as much of the connection's pending output as the socket takes
+// without waiting.
+inline SendResult send_output(ServerConnection &conn) {
 #ifdef MSG_NOSIGNAL
   const int flags = MSG_NOSIGNAL;
 #else
   const int flags = 0;
 #endif
-  size_t off = 0;
-  bool ok = true;
-  while (off < conn.out.size()) {
-    auto n = send(conn.sock, conn.out.data() + off,
-                  static_cast<int>(conn.out.size() - off), flags);
+  while (conn.has_pending_output()) {
+    auto n = send(conn.sock, conn.out.data() + conn.out_pos,
+                  static_cast<int>(conn.out.size() - conn.out_pos), flags);
     if (n > 0) {
-      off += static_cast<size_t>(n);
+      conn.out_pos += static_cast<size_t>(n);
       continue;
     }
     auto err = socket_error();
     if (n < 0 && is_interrupted(err)) { continue; }
-    if (n < 0 && is_would_block(err) && wait_socket(conn.sock, POLLOUT, deadline)) {
-      continue;
-    }
-    ok = false;
-    break;
+    if (n < 0 && is_would_block(err)) { return SendResult::WouldBlock; }
+    return SendResult::Failed;
   }
   conn.out.clear();
-  return ok;
+  conn.out_pos = 0;
+  return SendResult::Sent;
+}
+
+// Whether the client has closed its side of the connection or reset it.
+// Does not consume anything.
+inline bool peer_closed(socket_t sock) {
+  char c;
+#ifdef MSG_DONTWAIT
+  auto n = recv(sock, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+#else
+  auto n = recv(sock, &c, 1, MSG_PEEK);
+#endif
+  if (n > 0) { return false; }
+  if (n == 0) { return true; }
+  auto err = socket_error();
+  return !is_would_block(err) && !is_interrupted(err);
 }
 
 // Readiness notification for the listening socket and for parked
 // connections. Connections are registered one-shot: a connection is reported
-// once, the next time it is readable (or the peer closed it), and then not
-// again until rearm(). Only the server's poller thread calls wait(); the other
-// members may be called from any thread.
+// once, the next time it is readable (or the peer closed it) or, when it was
+// armed for output, writable (or failed), and then not again until rearm().
+// Only the server's poller thread calls wait(); the other members may be
+// called from any thread.
 class Poller {
 public:
 #ifdef CPPHTTPLIB_USE_EPOLL
@@ -2538,12 +2807,12 @@ public:
     ctl(EPOLL_CTL_MOD, listener_, enabled ? (uint32_t)EPOLLIN : 0u, &listener_);
   }
 
-  bool add(socket_t sock, void *ptr) {
-    return ctl(EPOLL_CTL_ADD, sock, EPOLLIN | EPOLLRDHUP | EPOLLONESHOT, ptr);
+  bool add(socket_t sock, void *ptr, bool output) {
+    return ctl(EPOLL_CTL_ADD, sock, events(output), ptr);
   }
 
-  bool rearm(socket_t sock, void *ptr) {
-    return ctl(EPOLL_CTL_MOD, sock, EPOLLIN | EPOLLRDHUP | EPOLLONESHOT, ptr);
+  bool rearm(socket_t sock, void *ptr, bool output) {
+    return ctl(EPOLL_CTL_MOD, sock, events(output), ptr);
   }
 
   void remove(socket_t sock) { epoll_ctl(epfd_, EPOLL_CTL_DEL, sock, nullptr); }
@@ -2574,6 +2843,14 @@ public:
   }
 
 private:
+  // A connection waiting for output only needs to become writable; a peer
+  // that closed its sending side may still read the answer. Errors and
+  // hangups are always reported.
+  static uint32_t events(bool output) {
+    return output ? (uint32_t)(EPOLLOUT | EPOLLONESHOT)
+                  : (uint32_t)(EPOLLIN | EPOLLRDHUP | EPOLLONESHOT);
+  }
+
   bool ctl(int op, socket_t sock, uint32_t events, void *ptr) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -2630,12 +2907,14 @@ private:
     listener_enabled_ = enabled;
   }
 
-  bool add(socket_t sock, void *ptr) { return rearm(sock, ptr); }
+  bool add(socket_t sock, void *ptr, bool output) {
+    return rearm(sock, ptr, output);
+  }
 
-  bool rearm(socket_t sock, void *ptr) {
+  bool rearm(socket_t sock, void *ptr, bool output) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      armed_[sock] = ptr;
+      armed_[sock] = std::make_pair(ptr, output);
     }
     wake();
     return true;
@@ -2665,8 +2944,9 @@ private:
       }
       for (const auto &x : armed_) {
         pfd.fd = x.first;
+        pfd.events = x.second.second ? POLLOUT : POLLIN;
         fds.push_back(pfd);
-        ptrs.push_back(x.second);
+        ptrs.push_back(x.second.first);
       }
     }
     auto n = poll(fds.data(), static_cast<unsigned long>(fds.size()), timeout_ms);
@@ -2684,7 +2964,7 @@ private:
         continue;
       }
       auto it = armed_.find(fds[i].fd);
-      if (it != armed_.end() && it->second == ptrs[i]) {
+      if (it != armed_.end() && it->second.first == ptrs[i]) {
         armed_.erase(it);
         ready.push_back(ptrs[i]);
       }
@@ -2703,7 +2983,8 @@ private:
   socket_t wake_;
   socket_t listener_;
   bool listener_enabled_;
-  std::map<socket_t, void *> armed_;
+  // Armed connections: their pointer, and whether they wait for output.
+  std::map<socket_t, std::pair<void *, bool>> armed_;
 #endif
 };
 
@@ -2825,27 +3106,6 @@ inline bool Server::is_running() const { return is_running_; }
 inline void Server::stop() {
   stop_requested_ = true;
   poller_->wake();
-}
-
-inline bool Server::parse_request_line(const char *s, Request &req) {
-  static std::regex re("(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) "
-                       "(([^?]+)(?:\\?(.+?))?) (HTTP/1\\.[01])\r\n");
-
-  std::cmatch m;
-  if (std::regex_match(s, m, re)) {
-    req.version = std::string(m[5]);
-    req.method = std::string(m[1]);
-    req.target = std::string(m[2]);
-    req.path = detail::decode_url(m[3]);
-
-    // Parse query text
-    auto len = std::distance(m[4].first, m[4].second);
-    if (len > 0) { detail::parse_query_text(m[4], req.params); }
-
-    return true;
-  }
-
-  return false;
 }
 
 inline bool Server::write_response(Stream &strm, bool last_connection,
@@ -3125,13 +3385,16 @@ inline bool Server::listen_internal() {
   }
   completed.clear();
   for (auto conn : readable) { close_connection(conn); }
-  std::list<detail::ServerConnection *> idle;
+  std::vector<detail::ServerConnection *> parked;
   {
-    std::lock_guard<std::mutex> lock(idle_mutex_);
-    idle.swap(idle_);
-    for (auto conn : idle) { conn->parked = false; }
+    std::lock_guard<std::mutex> lock(park_mutex_);
+    for (auto &x : parked_) {
+      x.second->parked = false;
+      parked.push_back(x.second);
+    }
+    parked_.clear();
   }
-  for (auto conn : idle) { close_connection(conn); }
+  for (auto conn : parked) { close_connection(conn); }
 
   is_running_ = false;
   stop_requested_ = false;
@@ -3147,11 +3410,9 @@ inline int Server::next_timeout_ms() {
                 1;
     if (left < timeout) { timeout = left > 0 ? static_cast<int>(left) : 0; }
   }
-  std::lock_guard<std::mutex> lock(idle_mutex_);
-  if (!idle_.empty()) {
-    auto expiry = idle_.front()->idle_since +
-                  std::chrono::seconds(CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND) +
-                  std::chrono::microseconds(CPPHTTPLIB_KEEPALIVE_TIMEOUT_USECOND);
+  std::lock_guard<std::mutex> lock(park_mutex_);
+  if (!parked_.empty()) {
+    auto expiry = parked_.begin()->first;
     auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                     expiry - std::chrono::steady_clock::now())
                     .count() +
@@ -3181,9 +3442,9 @@ inline bool Server::poll_loop() {
     for (auto ptr : ready) {
       auto conn = static_cast<detail::ServerConnection *>(ptr);
       {
-        std::lock_guard<std::mutex> lock(idle_mutex_);
+        std::lock_guard<std::mutex> lock(park_mutex_);
         assert(conn->parked);
-        idle_.erase(conn->idle_pos);
+        parked_.erase(conn->park_pos);
         conn->parked = false;
       }
       make_readable(conn);
@@ -3191,7 +3452,7 @@ inline bool Server::poll_loop() {
 
     if (listener_ready && !accept_connections()) { return false; }
 
-    expire_idle_connections();
+    expire_parked_connections();
   }
 }
 
@@ -3261,28 +3522,48 @@ inline bool Server::accept_connections() {
 #endif
     auto conn = new detail::ServerConnection(sock);
     conn->remote_addr = detail::get_remote_addr(sock);
-    park(conn);
+    park_for_request(conn);
   }
 }
 
-inline void Server::park(detail::ServerConnection *conn) {
+inline void Server::park(detail::ServerConnection *conn, bool output,
+                         std::chrono::steady_clock::time_point deadline) {
   bool ok;
+  bool earliest;
   {
-    std::lock_guard<std::mutex> lock(idle_mutex_);
+    std::lock_guard<std::mutex> lock(park_mutex_);
     conn->parked = true;
-    conn->idle_since = std::chrono::steady_clock::now();
-    conn->idle_pos = idle_.insert(idle_.end(), conn);
+    conn->park_pos = parked_.emplace(deadline, conn);
+    earliest = conn->park_pos == parked_.begin();
     // Armed while the lock is held, so the poller cannot see the event
-    // before the connection is in the idle list.
-    ok = conn->registered ? poller_->rearm(conn->sock, conn)
-                          : poller_->add(conn->sock, conn);
+    // before the connection is in the map.
+    ok = conn->registered ? poller_->rearm(conn->sock, conn, output)
+                          : poller_->add(conn->sock, conn, output);
     conn->registered = true;
     if (!ok) {
-      idle_.erase(conn->idle_pos);
+      parked_.erase(conn->park_pos);
       conn->parked = false;
     }
   }
-  if (!ok) { close_connection(conn); }
+  if (!ok) {
+    close_connection(conn);
+  } else if (earliest) {
+    // The poller may be waiting with a timeout computed for a later
+    // deadline.
+    poller_->wake();
+  }
+}
+
+// Parks a connection until its next request, or the rest of the one being
+// read, arrives.
+inline void Server::park_for_request(detail::ServerConnection *conn) {
+  auto deadline =
+      conn->request_started
+          ? conn->request_deadline
+          : std::chrono::steady_clock::now() +
+                std::chrono::seconds(CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND) +
+                std::chrono::microseconds(CPPHTTPLIB_KEEPALIVE_TIMEOUT_USECOND);
+  park(conn, false, deadline);
 }
 
 inline void Server::make_readable(detail::ServerConnection *conn) {
@@ -3297,16 +3578,17 @@ inline void Server::make_readable(detail::ServerConnection *conn) {
   close_connection(conn);
 }
 
-inline void Server::expire_idle_connections() {
-  auto timeout = std::chrono::seconds(CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND) +
-                 std::chrono::microseconds(CPPHTTPLIB_KEEPALIVE_TIMEOUT_USECOND);
+// Closes the parked connections whose deadline has passed: idle keep-alive
+// connections, requests that did not arrive in time, and responses the
+// client did not take in time.
+inline void Server::expire_parked_connections() {
   auto now = std::chrono::steady_clock::now();
   std::vector<detail::ServerConnection *> expired;
   {
-    std::lock_guard<std::mutex> lock(idle_mutex_);
-    while (!idle_.empty() && idle_.front()->idle_since + timeout <= now) {
-      auto conn = idle_.front();
-      idle_.pop_front();
+    std::lock_guard<std::mutex> lock(park_mutex_);
+    while (!parked_.empty() && parked_.begin()->first <= now) {
+      auto conn = parked_.begin()->second;
+      parked_.erase(parked_.begin());
       conn->parked = false;
       expired.push_back(conn);
     }
@@ -3363,7 +3645,78 @@ inline void Server::io_thread() {
   }
 }
 
+// Serves a connection that became ready: sends the rest of a response, or
+// reads what has arrived of a request and handles it once it is complete.
+// Never waits for the client.
 inline void Server::serve(detail::ServerConnection *conn) {
+  if (conn->has_pending_output()) {
+    send_and_continue(conn);
+    return;
+  }
+
+  int status = -1;
+  try {
+    auto &parser = conn->parser;
+    char buf[16384];
+    for (;;) {
+      if (!conn->request_started &&
+          (parser.started() || conn->has_buffered_input())) {
+        conn->request_started = true;
+        conn->request_deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::seconds(CPPHTTPLIB_READ_TIMEOUT_SECOND) +
+            std::chrono::microseconds(CPPHTTPLIB_READ_TIMEOUT_USECOND);
+      }
+      auto result = parser.parse(conn->in.data(), conn->in.size(),
+                                 conn->in_pos, payload_max_length_);
+      if (result == detail::RequestParser::Failed) {
+        status = parser.status();
+        break;
+      }
+      if (result == detail::RequestParser::Complete) { break; }
+      if (conn->end_of_stream) {
+        // The client stopped sending in the middle of a request (or
+        // before one).
+        status = parser.status_at_end_of_stream(conn->has_buffered_input());
+        if (status == 0) {
+          close_connection(conn);
+          return;
+        }
+        break;
+      }
+      // Keep only the unparsed bytes, then take whatever has arrived.
+      if (conn->in_pos > 0) {
+        conn->in.erase(0, conn->in_pos);
+        conn->in_pos = 0;
+      }
+      auto n = recv(conn->sock, buf, sizeof(buf), 0);
+      if (n > 0) {
+        conn->in.append(buf, static_cast<size_t>(n));
+        continue;
+      }
+      if (n == 0) {
+        conn->end_of_stream = true;
+        continue;
+      }
+      auto err = detail::socket_error();
+      if (detail::is_interrupted(err)) { continue; }
+      if (detail::is_would_block(err)) {
+        park_for_request(conn);
+      } else {
+        close_connection(conn);
+      }
+      return;
+    }
+  } catch (...) {
+    close_connection(conn);
+    throw;
+  }
+  handle(conn, status);
+}
+
+// Answers the request the connection's parser has read: runs its handler,
+// or answers `status` when the request could not be read.
+inline void Server::handle(detail::ServerConnection *conn, int status) {
   std::shared_ptr<detail::ServerExchange> ex;
   try {
     ex = std::make_shared<detail::ServerExchange>(*this, conn);
@@ -3373,14 +3726,29 @@ inline void Server::serve(detail::ServerConnection *conn) {
   }
   // From here on the exchange owns the connection: it closes it if
   // anything below throws.
-  if (!read_request(*ex)) {
-    // The peer closed the connection, or no complete request line arrived
-    // in time: there is nobody to answer.
-    return; // ~ServerExchange closes the connection
-  }
-
   auto &req = ex->req;
   auto &res = ex->res;
+  req = std::move(conn->parser.req);
+  conn->parser.reset();
+  conn->request_started = false;
+
+  ex->last_connection = conn->requests + 1 >= keep_alive_max_count_;
+  res.version = "HTTP/1.1";
+  req.remote_addr = conn->remote_addr;
+  if (status != -1) {
+    // The rest of the connection cannot be read as requests.
+    res.status = status;
+    ex->connection_close = true;
+  } else {
+    if (req.get_header_value("Connection") == "close") {
+      ex->connection_close = true;
+    }
+    if (req.version == "HTTP/1.0" &&
+        req.get_header_value("Connection") != "Keep-Alive") {
+      ex->connection_close = true;
+    }
+  }
+
   if (res.status == -1) {
     res.exchange_ = ex.get();
     try {
@@ -3401,96 +3769,6 @@ inline void Server::serve(detail::ServerConnection *conn) {
   if (!res.deferred_) { finish(*ex); }
 }
 
-inline bool Server::read_request(detail::ServerExchange &ex) {
-  auto &conn = *ex.conn;
-  auto &req = ex.req;
-  auto &res = ex.res;
-  detail::ConnectionStream strm(
-      conn, std::chrono::steady_clock::now() +
-                std::chrono::seconds(CPPHTTPLIB_READ_TIMEOUT_SECOND) +
-                std::chrono::microseconds(CPPHTTPLIB_READ_TIMEOUT_USECOND));
-
-  ex.last_connection = conn.requests + 1 >= keep_alive_max_count_;
-  res.version = "HTTP/1.1";
-
-  constexpr auto bufsiz = 2048;
-  char buf[bufsiz];
-
-  detail::stream_line_reader reader(strm, buf, bufsiz,
-                                    CPPHTTPLIB_HEADER_MAX_LENGTH);
-
-  if (!reader.getline()) {
-    // A request line too long to read at all: answer without reading
-    // further, and close.
-    if (reader.exceeded()) {
-      res.status = 414;
-      ex.connection_close = true;
-      return true;
-    }
-    // Connection has been closed on client
-    return false;
-  }
-
-  // Check if the request URI doesn't exceed the limit
-  if (reader.size() > CPPHTTPLIB_REQUEST_URI_MAX_LENGTH) {
-    Headers dummy;
-    detail::read_headers(strm, dummy);
-    res.status = 414;
-    ex.connection_close = true;
-    return true;
-  }
-
-  // Request line and headers
-  if (!parse_request_line(reader.ptr(), req) ||
-      !detail::read_headers(strm, req.headers)) {
-    res.status = 400;
-    ex.connection_close = true;
-    return true;
-  }
-
-  if (req.get_header_value("Connection") == "close") {
-    ex.connection_close = true;
-  }
-
-  if (req.version == "HTTP/1.0" &&
-      req.get_header_value("Connection") != "Keep-Alive") {
-    ex.connection_close = true;
-  }
-
-  req.remote_addr = conn.remote_addr;
-
-  // Body
-  if (req.method == "POST" || req.method == "PUT" || req.method == "PATCH") {
-    if (!detail::read_content(strm, req, payload_max_length_, res.status,
-                              Progress(), [&](const char *buf, size_t n) {
-                                if (req.body.size() + n > req.body.max_size()) {
-                                  return false;
-                                }
-                                req.body.append(buf, n);
-                                return true;
-                              })) {
-      // The rest of the body may still be in flight: do not try to read
-      // another request from this connection.
-      ex.connection_close = true;
-      return true;
-    }
-
-    // Bodies are not parsed as forms (urlencoded or multipart): no
-    // handler of this service reads req.params from a body or req.files,
-    // and the multipart parser matched std::regex against body lines.
-  }
-
-  //Elekto: disable ranges
-  /*if (req.has_header("Range")) {
-    const auto &range_header_value = req.get_header_value("Range");
-    if (!detail::parse_range_header(range_header_value, req.ranges)) {
-      // TODO: error
-    }
-  }*/
-
-  return true;
-}
-
 inline void Server::finish(detail::ServerExchange &ex) {
   auto conn = ex.conn;
   ex.conn = nullptr;
@@ -3499,27 +3777,47 @@ inline void Server::finish(detail::ServerExchange &ex) {
   auto &res = ex.res;
   if (res.status == -1) { res.status = 200; }
 
-  auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::seconds(CPPHTTPLIB_WRITE_TIMEOUT_SECOND);
   bool close = ex.connection_close || ex.last_connection;
   bool ok;
   try {
-    detail::ConnectionStream strm(*conn, deadline);
+    detail::OutputStream strm(*conn);
     ok = write_response(strm, close, ex.req, res);
-    ok = detail::flush_output(*conn, deadline) && ok;
   } catch (...) {
     close_connection(conn);
     throw;
   }
   conn->requests++;
+  if (!ok) {
+    close_connection(conn);
+    return;
+  }
+  conn->close_after_output = close;
+  conn->output_deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::seconds(CPPHTTPLIB_WRITE_TIMEOUT_SECOND);
+  send_and_continue(conn);
+}
 
-  if (!ok || close) {
+// Sends what the socket takes of the connection's response; once all of it
+// is sent, goes on with the connection: closes it, serves a pipelined
+// request, or parks it until the next request.
+inline void Server::send_and_continue(detail::ServerConnection *conn) {
+  switch (detail::send_output(*conn)) {
+  case detail::SendResult::Failed: close_connection(conn); return;
+  case detail::SendResult::WouldBlock:
+    park(conn, true, conn->output_deadline);
+    return;
+  case detail::SendResult::Sent: break;
+  }
+  if (conn->close_after_output) {
     close_connection(conn);
   } else if (conn->has_buffered_input()) {
     // A pipelined request is already here; queue it behind the others.
     make_readable(conn);
+  } else if (conn->end_of_stream) {
+    close_connection(conn);
   } else {
-    park(conn);
+    park_for_request(conn);
   }
 }
 

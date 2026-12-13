@@ -51,19 +51,23 @@ namespace randomx {
 
 	// Who does what:
 	//  - The thread that calls Service::run() waits for socket events
-	//    (epoll on Linux, poll elsewhere) and accepts connections. Idle
-	//    keep-alive connections are parked there and cost no thread.
-	//  - httplib's I/O threads read a request from a connection that has
-	//    data, run its handler and write the response. /info, /seed for a
-	//    resident seed and every error answer complete right there.
+	//    (epoll on Linux, poll elsewhere) and accepts connections.
+	//    Connections that wait for their next request, for the rest of a
+	//    request or for room to send a response are parked there and cost
+	//    no thread.
+	//  - httplib's I/O threads take what has arrived on a connection,
+	//    without waiting for more, run the handler once a request is
+	//    complete and send what the socket takes of the response. /info,
+	//    /seed for a resident seed and every error answer complete right
+	//    there.
 	//  - /hash and /batch are queued to the hash pool (pool_), whose
 	//    workers each own virtual machines; the finished response goes back
 	//    to an I/O thread to be written.
 	//  - /seed for a seed that is not resident is handed to the slot
 	//    builder (slots_), which builds one slot at a time; the response is
 	//    written when that build is done.
-	// No thread ever waits for another request: waiting is done by parked
-	// connections and deferred responses, not by threads.
+	// No thread ever waits for a client or for another request: waiting is
+	// done by parked connections and deferred responses, not by threads.
 	struct ServicePrivate {
 		static const int AutoFlags = INT_MAX;
 		// Default number of concurrently-held seed slots when the caller
