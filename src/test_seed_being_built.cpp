@@ -149,7 +149,8 @@ namespace {
 		RawConn* c = &conn;
 		auto seeded = std::async(std::launch::async, [c] { return c->read(); });
 		size_t waiting = 0;
-		check(waitUntil([&] { waiting = service.waitingSeedRequests(); return waiting == 2; }),
+		bool attached = waitUntil([&] { waiting = service.waitingSeedRequests(); return waiting == 2; });
+		check(attached,
 			what + ": " + std::to_string(waiting) + " POST /seed requests wait for the build in progress, want 2");
 		check(seeded.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout,
 			what + ": POST /seed waits for the build in progress");
@@ -265,7 +266,8 @@ int main() {
 		long long abandonedBefore = counter(port, "abandoned_requests");
 		// The first POST /seed C is still waiting for its build.
 		int before = -1;
-		check(waitServerConnections(port, 1, before), std::to_string(before) +
+		bool firstWaiting = waitServerConnections(port, 1, before);
+		check(firstWaiting, std::to_string(before) +
 			" connections held before the clients, want 1 (the first POST /seed C)");
 		std::vector<std::unique_ptr<RawConn>> clients;
 		for (int i = 0; i < kClients; ++i) {

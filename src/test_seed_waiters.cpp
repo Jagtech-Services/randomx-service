@@ -125,7 +125,8 @@ int main() {
 	gate.release(a);
 	check(oneShot(port, seedRequest(kKeyA)).status == 204, "POST /seed A");
 	int held = -1;
-	check(waitServerConnections(port, 0, held), "the service still holds " + std::to_string(held) +
+	bool initiallyIdle = waitServerConnections(port, 0, held);
+	check(initiallyIdle, "the service still holds " + std::to_string(held) +
 		" connections after POST /seed A");
 
 	// The build of B is held, and C is queued behind it. One client waits
@@ -154,7 +155,8 @@ int main() {
 	}
 	const int clients = 2 + kLeaving;
 	size_t waiting = 0;
-	check(waitUntil([&] { waiting = service.waitingSeedRequests(); return waiting == (size_t)clients; }),
+	bool attached = waitUntil([&] { waiting = service.waitingSeedRequests(); return waiting == (size_t)clients; });
+	check(attached,
 		std::to_string(waiting) + " POST /seed requests attached to the builds, want " + std::to_string(clients));
 	held = serverConnections(port);
 	check(held == clients, "the service holds " + std::to_string(held) + " connections, want " + std::to_string(clients));
@@ -205,7 +207,8 @@ int main() {
 
 	staying.close();
 	halfClosed.close();
-	check(waitServerConnections(port, 0, now), std::to_string(now) + " connections held in the end, want 0");
+	bool drained = waitServerConnections(port, 0, now);
+	check(drained, std::to_string(now) + " connections held in the end, want 0");
 
 	server.stop();
 	if (failures() != 0) {

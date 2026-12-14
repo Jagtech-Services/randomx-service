@@ -134,7 +134,8 @@ namespace {
 	// could otherwise get ahead of one sent before it.
 	std::chrono::steady_clock::time_point waitQueued(long long count, const std::string& what) {
 		long long queued = -1;
-		check(waitUntil([&] { queued = counter("queued_hashes"); return queued == count; }),
+		bool atDepth = waitUntil([&] { queued = counter("queued_hashes"); return queued == count; });
+		check(atDepth,
 			what + ": " + std::to_string(queued) + " requests queued, want " + std::to_string(count));
 		return std::chrono::steady_clock::now();
 	}
@@ -159,6 +160,7 @@ namespace {
 			check(waitUntil([&] { return tcpState(serverEnd) == TCP_CLOSE_WAIT; }), what + ": the server did not see the close");
 		}
 #else
+		(void)what;
 		conn->close();
 #endif
 	}

@@ -340,7 +340,8 @@ namespace {
 	// answers them all and closes the connection itself.
 	void stalledReaders() {
 		int before = -1;
-		check(waitServerConnections(port, 0, before), "connections held before the stalled readers: " + std::to_string(before));
+		bool initiallyIdle = waitServerConnections(port, 0, before);
+		check(initiallyIdle, "connections held before the stalled readers: " + std::to_string(before));
 		const int kRequests = 4000;
 		std::string requests;
 		for (int i = 0; i < kRequests; ++i) {
@@ -397,7 +398,8 @@ namespace {
 		// the connections: none is left.
 		std::vector<long long> closedAt = closeTimes(stalled, starts, WaitFor::Reset);
 		int after = -1;
-		check(waitServerConnections(port, 0, after), "the server still holds " + std::to_string(after) +
+		bool drained = waitServerConnections(port, 0, after);
+		check(drained, "the server still holds " + std::to_string(after) +
 			" connections after the stalled readers' deadline");
 		for (size_t i = 0; i < stalled.size(); ++i) {
 			check(deadlineMet(closedAt[i]), "stalled reader " + std::to_string(i) +
@@ -438,7 +440,8 @@ namespace {
 		for (const Case& c : cases) {
 			const std::string what = c.what;
 			int before = -1;
-			check(waitServerConnections(port, 0, before), what + ": connections held before: " + std::to_string(before));
+			bool initiallyIdle = waitServerConnections(port, 0, before);
+			check(initiallyIdle, what + ": connections held before: " + std::to_string(before));
 			int fd = openRaw(4096);
 			check(fd >= 0, what + ": connect");
 			int serverEnd = fd >= 0 ? waitServerEnd(fd, what) : -1;
@@ -488,7 +491,8 @@ namespace {
 			check(deadlineMet(ms), what + ": connection reset after " + std::to_string(ms) + " ms, want " +
 				std::to_string(kDeadlineMs) + " or a little more (-1: timeout, -2: no reset)");
 			int after = -1;
-			check(waitServerConnections(port, 0, after), what + ": the server still holds " + std::to_string(after) + " connections");
+			bool drained = waitServerConnections(port, 0, after);
+			check(drained, what + ": the server still holds " + std::to_string(after) + " connections");
 			::close(fd);
 		}
 #endif

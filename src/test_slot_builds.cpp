@@ -212,7 +212,8 @@ int main() {
 	// after the 422 above, then retries the hash).
 	auto seedC2 = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyC), 120); });
 	size_t waiting = 0;
-	check(waitUntil([&] { waiting = server.service().waitingSeedRequests(); return waiting == 2; }),
+	bool attached = waitUntil([&] { waiting = server.service().waitingSeedRequests(); return waiting == 2; });
+	check(attached,
 		std::to_string(waiting) + " POST /seed requests wait for the build of C, want 2");
 	check(seedC2.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout,
 		"a second POST /seed C waits for the build in progress");
