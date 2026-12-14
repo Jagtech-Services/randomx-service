@@ -469,6 +469,9 @@ public:
   // it before listen().
   void set_keep_alive_timeout(time_t sec);
   void set_payload_max_length(size_t length);
+  // accept() calls that failed for lack of descriptors or memory since the
+  // server last accepted a connection: 0 while it accepts. Any thread.
+  unsigned long accept_failures() const;
   // Number of threads that read requests, run handlers and write responses
   // (default CPPHTTPLIB_IO_THREAD_COUNT). Takes effect at the next listen().
   void set_io_thread_count(size_t count);
@@ -554,10 +557,11 @@ private:
   // Used by the polling thread only.
   std::chrono::steady_clock::time_point next_watch_;
 
-  // accept() backoff, used by the polling thread only.
+  // accept() backoff, used by the polling thread only (accept_failures_
+  // is also read by accept_failures()).
   bool accept_paused_;
   std::chrono::steady_clock::time_point accept_resume_;
-  unsigned long accept_failures_;
+  std::atomic<unsigned long> accept_failures_;
   std::function<void(const std::string &)> error_logger_;
 
   std::string base_dir_;
@@ -3371,6 +3375,10 @@ inline void Server::set_keep_alive_timeout(time_t sec) {
   keep_alive_timeout_sec_ = sec;
 }
 
+inline unsigned long Server::accept_failures() const {
+  return accept_failures_.load();
+}
+
 inline void Server::set_payload_max_length(size_t length) {
   payload_max_length_ = length;
 }
@@ -3801,7 +3809,7 @@ inline bool Server::accept_connections() {
     }
     if (accept_failures_ > 0) {
       log_error("accepting connections again after " +
-                std::to_string(accept_failures_) + " failed attempts");
+                std::to_string(accept_failures_.load()) + " failed attempts");
       accept_failures_ = 0;
     }
 #ifndef __linux__

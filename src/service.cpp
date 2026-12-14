@@ -185,6 +185,10 @@ namespace randomx {
 		return data_->slots_.waiting();
 	}
 
+	unsigned long Service::acceptFailures() const {
+		return data_->server_.accept_failures();
+	}
+
 	int Service::getDefaultBuildNice() {
 		return SeedSlots::defaultBuildNice();
 	}

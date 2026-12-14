@@ -119,6 +119,11 @@ namespace randomx {
 		// tests and diagnostics.
 		size_t waitingSeedRequests() const;
 
+		// accept() calls that failed for lack of file descriptors or memory
+		// since the service last accepted a connection: 0 while it accepts.
+		// For tests and diagnostics.
+		unsigned long acceptFailures() const;
+
 		// Builds run this much lower in priority than hashing: on Linux the
 		// builder thread and the threads that initialize a dataset get a
 		// nice value this much higher (at most 19). 0 leaves their priority

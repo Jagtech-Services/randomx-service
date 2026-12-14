@@ -34,6 +34,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // The connections are opened by a child process (this binary, started
 // with --hold-connections), so only the service's own descriptors count
 // against the lowered limit. Ported from the review's emfile reproducer.
+//
+// Nothing here depends on timing: the limit is set once the service holds
+// no connection, the connections it accepts stay open (idle connections are
+// kept for 600 s instead of 5 s), so it runs out of descriptors exactly
+// once, and the test waits for what the service does: for it to have
+// failed to accept several times (Service::acceptFailures), and for it to
+// log that it accepts again once the limit is raised.
 
 #include "test_support.h"
 
@@ -58,6 +65,10 @@ using namespace testsupport;
 namespace {
 
 	const int kChildConnections = 40;
+	// More than one, so a message per failed attempt would show.
+	const unsigned long kFailedAttempts = 3;
+	// Idle connections are kept this long, far longer than the test runs.
+	const int kIdleSeconds = 600;
 
 	// Child: waits for "go" on stdin, opens count connections to port,
 	// sends a keep-alive GET /info on each, writes "ready" to stdout and
@@ -120,7 +131,8 @@ namespace {
 		return count - 3; // ".", ".." and the directory itself
 	}
 
-	std::string readLine(int fd, int timeoutMs) {
+	// The limit is only a safety net.
+	std::string readLine(int fd, long long timeoutMs = kSafetyNetMs) {
 		std::string line;
 		auto start = std::chrono::steady_clock::now();
 		while (millisSince(start) < timeoutMs) {
@@ -143,21 +155,39 @@ namespace {
 		return line;
 	}
 
-	// The number of open descriptors once it has not changed for 200 ms:
-	// a connection the service is still closing would otherwise be counted
-	// now and freed later, letting the service accept once more and run
-	// into the limit a second time.
-	int stableDescriptors() {
-		int last = openDescriptors();
-		int same = 0;
-		auto start = std::chrono::steady_clock::now();
-		while (same < 4 && millisSince(start) < 5000) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-			int now = openDescriptors();
-			same = now == last ? same + 1 : 0;
-			last = now;
+	// Sockets of the service's connections on port, whatever their state:
+	// every socket on that local port but the listening one. One the
+	// service has not closed yet would be freed after the limit is set,
+	// letting it accept once more and run into the limit a second time.
+	int serviceSockets(int port) {
+		int count = 0;
+		for (int fd : openFds()) {
+			sockaddr_in local;
+			socklen_t len = sizeof(local);
+			int listening = 0;
+			socklen_t optLen = sizeof(listening);
+			if (getsockname(fd, (sockaddr*)&local, &len) == 0 && local.sin_family == AF_INET &&
+				ntohs(local.sin_port) == port && getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &optLen) == 0 &&
+				listening == 0) {
+				++count;
+			}
 		}
-		return last;
+		return count;
+	}
+
+	// What the service logged so far. pread leaves the offset that the
+	// service's stderr shares with the file alone, and opens nothing, so it
+	// works while descriptors are out.
+	std::string logged(FILE* log) {
+		std::string text;
+		char buf[4096];
+		off_t off = 0;
+		ssize_t n;
+		while ((n = pread(fileno(log), buf, sizeof(buf), off)) > 0) {
+			text.append(buf, (size_t)n);
+			off += n;
+		}
+		return text;
 	}
 
 	int countLines(const std::string& text, const std::string& needle) {
@@ -177,11 +207,13 @@ int main(int argc, char** argv) {
 	startWatchdog(240, "fd_exhaustion");
 
 	Server server(1, lightFlags(), 1);
+	server.service().setKeepAliveTimeout(kIdleSeconds);
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;
 	}
 	int port = server.port();
+	randomx::Service& service = server.service();
 	// Connection: close, so the service closes this connection itself
 	// right after answering.
 	check(oneShot(port, httpPost("/seed", kKeyA, kBin, std::vector<std::pair<std::string, std::string>>(), false)).status == 204,
@@ -216,67 +248,68 @@ int main(int argc, char** argv) {
 	fflush(stderr);
 	dup2(fileno(log), 2);
 
-	// Leave the service room for a few connections only.
+	// Leave the service room for a few connections only, once it has
+	// closed all of its earlier ones.
+	int sockets = -1;
+	check(waitUntil([&] { sockets = serviceSockets(port); return sockets == 0; }),
+		"the service closed its connections before the limit is lowered: " + std::to_string(sockets) + " left");
 	rlimit original;
 	getrlimit(RLIMIT_NOFILE, &original);
 	rlimit low = original;
-	low.rlim_cur = (rlim_t)(stableDescriptors() + 6);
+	low.rlim_cur = (rlim_t)(openDescriptors() + 6);
 	setrlimit(RLIMIT_NOFILE, &low);
 
 	ssize_t sent = write(toChild[1], "go\n", 3);
-	std::string ready = readLine(fromChild[0], 30000);
-	// Let the service run into the limit, back off and retry a few times.
-	std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+	std::string ready = readLine(fromChild[0]);
+	// The service runs into the limit, backs off and tries again: wait
+	// until it has failed several times (or stopped, as it used to).
+	// Nothing in this window may open a descriptor.
+	waitUntil([&] { return service.acceptFailures() >= kFailedAttempts || server.returned(); });
 	bool stoppedWhileLow = server.returned();
+	unsigned long failuresWhileLow = service.acceptFailures();
+	const std::string loggedWhileLow = logged(log);
 
+	// Descriptors are plentiful again: the service accepts the waiting
+	// connections and says so.
 	setrlimit(RLIMIT_NOFILE, &original);
+	const std::string recovered = "accepting connections again after ";
+	waitUntil([&] { return logged(log).find(recovered) != std::string::npos || server.returned(); });
+	const std::string loggedAll = logged(log);
 	fflush(stderr);
 	dup2(savedStderr, 2);
 	close(savedStderr);
+	fclose(log);
 
 	check(sent == 3 && ready == "ready " + std::to_string(kChildConnections),
 		"child opened " + std::to_string(kChildConnections) + " connections: \"" + ready + "\"");
 	check(!stoppedWhileLow, "the server kept running while out of file descriptors");
+	check(failuresWhileLow >= kFailedAttempts, "accept() failed " + std::to_string(failuresWhileLow) +
+		" time(s) while out of descriptors, want at least " + std::to_string(kFailedAttempts));
 
-	std::string logged;
-	{
-		char buf[4096];
-		rewind(log);
-		size_t n;
-		while ((n = fread(buf, 1, sizeof(buf), log)) > 0) {
-			logged.append(buf, n);
-		}
-		fclose(log);
-	}
-	std::cout << "logged while out of descriptors:\n" << logged;
-	// Logged once per episode of failures, not once per retry: about 15
-	// retries fit in the 1.5 s above. A descriptor freed meanwhile (for
-	// example a connection the service closes late) ends an episode and
-	// may start another one, so a second episode is allowed, as long as
-	// every episode but the last one was followed by a recovery line.
-	int failedLines = countLines(logged, "accept() failed: Too many open files");
-	int recoveredLines = countLines(logged, "accepting connections again after");
-	check(failedLines >= 1 && failedLines <= 2 && (failedLines == recoveredLines || failedLines == recoveredLines + 1),
-		"the accept() failure was logged once per episode: " + std::to_string(failedLines) + " failure line(s), " +
-		std::to_string(recoveredLines) + " recovery line(s)");
+	std::cout << "logged while out of descriptors:\n" << loggedAll;
+	// Logged once for the whole episode, not once per failed attempt, and
+	// once more when it ends, with the number of attempts.
+	const std::string failed = "accept() failed: Too many open files";
+	check(countLines(loggedWhileLow, failed) == 1 && countLines(loggedWhileLow, recovered) == 0,
+		"while out of descriptors, after " + std::to_string(failuresWhileLow) + " failed attempts: " +
+		std::to_string(countLines(loggedWhileLow, failed)) + " failure line(s), want 1, and " +
+		std::to_string(countLines(loggedWhileLow, recovered)) + " recovery line(s), want 0");
+	size_t at = loggedAll.find(recovered);
+	unsigned long attempts = at == std::string::npos ? 0 : strtoul(loggedAll.c_str() + at + recovered.size(), nullptr, 10);
+	check(countLines(loggedAll, failed) == 1 && countLines(loggedAll, recovered) == 1 && attempts >= failuresWhileLow,
+		"one episode: " + std::to_string(countLines(loggedAll, failed)) + " failure line(s), " +
+		std::to_string(countLines(loggedAll, recovered)) + " recovery line(s) after " + std::to_string(attempts) +
+		" failed attempts, want 1, 1 and at least " + std::to_string(failuresWhileLow));
+	check(service.acceptFailures() == 0, "the failures are reset once the service accepts again");
 
-	// The child lets go of its connections; the service accepts again.
+	// The child lets go of its connections; the service serves new ones.
 	close(toChild[1]);
 	int status = 0;
 	waitpid(child, &status, 0);
 	close(fromChild[0]);
 
-	auto start = std::chrono::steady_clock::now();
-	Response info;
-	while (millisSince(start) < 10000) {
-		info = oneShot(port, httpGet("/info", false), 5);
-		if (info.status == 200) {
-			break;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(50));
-	}
-	std::cout << "GET /info after the descriptors were freed: " << info.status << " after " << millisSince(start) << " ms" << std::endl;
-	check(info.status == 200, "GET /info after the descriptors were freed");
+	Response info = oneShot(port, httpGet("/info", false), 30);
+	check(info.status == 200, "GET /info after the descriptors were freed: status " + std::to_string(info.status));
 	Response hash = oneShot(port, hashRequest(kKeyA), 30);
 	check(hash.status == 200 && hash.body == kHashA, "hash after the descriptors were freed");
 	check(!server.returned(), "the server is still running");
