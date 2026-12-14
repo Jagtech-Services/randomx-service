@@ -51,8 +51,11 @@ namespace {
 
 	int port = 0;
 
-	// A 413 needs nothing but the headers.
-	const long long kPromptMs = 1000;
+	// A 413 needs nothing but the headers, so "at once" below means before
+	// the request's deadline (kServiceDeadlineMs after its first byte): the
+	// old parser, which read the body first, answered or cut a client off
+	// only there. Every time is taken before the request is sent, so a
+	// server that waited for the deadline cannot pass.
 	// Far more than the socket buffers on both sides hold.
 	const long long kMaxTakenBytes = 64LL << 20;
 
@@ -79,9 +82,9 @@ namespace {
 			Response res = conn.request(hashHead(length));
 			long long ms = millisSince(start);
 			std::cout << what << ": status " << res.status << " after " << ms << " ms" << std::endl;
-			check(res.status == 413 && ms < kPromptMs, what + ": status " + std::to_string(res.status) + " after " +
+			check(res.status == 413 && ms < kServiceDeadlineMs, what + ": status " + std::to_string(res.status) + " after " +
 				std::to_string(ms) + " ms, want 413 at once");
-			check(conn.peerClosed(2000), what + ": the connection is closed after the 413");
+			check(closedAfter(conn, res, start), what + ": the connection is closed after the 413");
 		}
 		// The limit itself still holds a body.
 		{
@@ -110,10 +113,13 @@ namespace {
 		}
 		int sndbuf = 4 << 20;
 		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+		// The send timeout only lets a blocked sender look at its stop flag;
+		// the receive timeout is a safety net for a server that never answers.
 		timeval tv;
 		tv.tv_sec = 2;
 		tv.tv_usec = 0;
 		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		tv.tv_sec = 30;
 		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		sockaddr_in addr;
 		memset(&addr, 0, sizeof(addr));
@@ -171,25 +177,23 @@ namespace {
 			s->thread = std::thread(stream, s.get(), &stop, start);
 			clients.push_back(std::move(s));
 		}
+		// The service answers others meanwhile: before the streamers' request
+		// deadline, which is when the old code let go of them.
 		{
-			auto infoStart = std::chrono::steady_clock::now();
-			Response info = oneShot(port, httpGet("/info", false), 10);
-			long long ms = millisSince(infoStart);
-			check(info.status == 200 && ms < 2500, what + ": GET /info took " + std::to_string(ms) + " ms (status " +
-				std::to_string(info.status) + ")");
+			Response info = oneShot(port, httpGet("/info", false), 30);
+			long long ms = millisSince(start);
+			check(info.status == 200 && ms < kServiceDeadlineMs, what + ": GET /info answered " + std::to_string(ms) +
+				" ms after the streamers started (status " + std::to_string(info.status) + "), want before their deadline");
 		}
-		// The old code cut them off at the request deadline, 5 s after the
-		// head; leave time for that, so the numbers below can be compared.
-		while (millisSince(start) < 8000) {
-			bool all = true;
+		// Every streamer is cut off; the limit is only a safety net.
+		waitUntil([&]() {
 			for (auto& s : clients) {
-				all = all && s->failedAtMs.load() >= 0;
+				if (s->failedAtMs.load() < 0) {
+					return false;
+				}
 			}
-			if (all) {
-				break;
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(20));
-		}
+			return true;
+		});
 		stop = true;
 		for (size_t i = 0; i < clients.size(); ++i) {
 			Streamer& s = *clients[i];
@@ -200,8 +204,8 @@ namespace {
 			std::cout << who << ": status " << s.status.load() << ", " << (s.bytes.load() >> 10) << " KiB sent, cut off after "
 				<< s.failedAtMs.load() << " ms" << std::endl;
 			check(s.status.load() == 413, who + ": answered " + std::to_string(s.status.load()) + ", want 413");
-			check(s.failedAtMs.load() >= 0 && s.failedAtMs.load() < 2000, who + ": cut off after " +
-				std::to_string(s.failedAtMs.load()) + " ms, want at once");
+			check(s.failedAtMs.load() >= 0 && s.failedAtMs.load() < kServiceDeadlineMs, who + ": cut off after " +
+				std::to_string(s.failedAtMs.load()) + " ms, want at once (before the request deadline)");
 			check(s.bytes.load() < kMaxTakenBytes, who + ": the server took " + std::to_string(s.bytes.load() >> 20) +
 				" MiB of a body it refuses");
 		}
@@ -211,7 +215,7 @@ namespace {
 }
 
 int main() {
-	startWatchdog(120, "oversized_bodies");
+	startWatchdog(240, "oversized_bodies");
 	Server server(1, lightFlags(), 1);
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;

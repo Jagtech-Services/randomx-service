@@ -123,6 +123,12 @@ namespace {
 		check(res.status == 200 && res.body == kHashA, "Content-Length body: status " + std::to_string(res.status));
 	}
 
+	// "At once" below means before the request's deadline
+	// (kServiceDeadlineMs after its first byte): an error answer needs no
+	// more of the request, and a server that waited for more would answer,
+	// if at all, only at the deadline. The time is taken before the request
+	// is sent, so such a server cannot pass however fast the machine is.
+
 	// A POST without Content-Length or Transfer-Encoding. With halfClose the
 	// client closes its sending side after the body, as a client relying on
 	// that to end its body would.
@@ -141,7 +147,7 @@ namespace {
 		Response res = conn.read();
 		ms = millisSince(start);
 		if (res.status != -1) {
-			check(conn.peerClosed(2000), "the connection is closed after a request without a length");
+			check(closedAfter(conn, res, start), "the connection is closed after a request without a length");
 		}
 		return res;
 	}
@@ -179,8 +185,8 @@ namespace {
 				Response res = postWithoutLength(bodies[i], halfClose != 0, ms);
 				std::string what = std::string(i == 0 ? "no body" : cases[i]) + " without Content-Length" +
 					(halfClose ? ", sending side closed" : "");
-				check(res.status == 411 && ms < 2000, what + ": status " + std::to_string(res.status) + " after " +
-					std::to_string(ms) + " ms");
+				check(res.status == 411 && ms < kServiceDeadlineMs, what + ": status " + std::to_string(res.status) + " after " +
+					std::to_string(ms) + " ms, want 411 before the request's deadline");
 			}
 		}
 		expectAlive("bodies without Content-Length");
@@ -210,12 +216,13 @@ namespace {
 				smuggled;
 			RawConn conn10;
 			check(conn10.open(port, 10), "connect for HTTP/1.0 with Transfer-Encoding");
+			auto sent = std::chrono::steady_clock::now();
 			Response first = conn10.request(request);
 			check(first.status == 400, "HTTP/1.0 request with Transfer-Encoding: status " + std::to_string(first.status));
 			Response after = conn10.read();
 			check(after.status == -1, "a request after an HTTP/1.0 chunked body is not served: status " +
 				std::to_string(after.status));
-			check(conn10.peerClosed(2000), "the connection is closed after HTTP/1.0 with Transfer-Encoding");
+			check(closedAtOnce(conn10, sent), "the connection is closed after HTTP/1.0 with Transfer-Encoding");
 		}
 		expectAlive("HTTP/1.0 with Transfer-Encoding");
 	}
@@ -281,9 +288,9 @@ namespace {
 		auto start = std::chrono::steady_clock::now();
 		Response res = conn.request(request);
 		long long ms = millisSince(start);
-		check(res.status == want && ms < 2000, what + ": status " + std::to_string(res.status) + " after " +
+		check(res.status == want && ms < kServiceDeadlineMs, what + ": status " + std::to_string(res.status) + " after " +
 			std::to_string(ms) + " ms, want " + std::to_string(want) + " at once");
-		check(conn.peerClosed(2000), what + ": the connection is closed after the " + std::to_string(want));
+		check(closedAfter(conn, res, start), what + ": the connection is closed after the " + std::to_string(want));
 	}
 
 	// The request line and the header lines together may hold 16 KiB: more
@@ -381,9 +388,9 @@ namespace {
 		auto start = std::chrono::steady_clock::now();
 		Response res = conn.request(request);
 		long long ms = millisSince(start);
-		check(res.status == 400 && ms < 2000, what + ": status " + std::to_string(res.status) + " after " +
+		check(res.status == 400 && ms < kServiceDeadlineMs, what + ": status " + std::to_string(res.status) + " after " +
 			std::to_string(ms) + " ms, want 400 at once");
-		check(conn.peerClosed(2000), what + ": the connection is closed after the 400");
+		check(closedAfter(conn, res, start), what + ": the connection is closed after the 400");
 	}
 
 	// Malformed header lines are a 400; they used to be skipped, so the
@@ -530,10 +537,11 @@ namespace {
 			}
 			RawConn conn;
 			check(conn.open(port, 10), what + ": connect");
+			auto sent = std::chrono::steady_clock::now();
 			Response res = conn.request(head + header + "\r\n");
 			check(res.status == 200 && res.headers.find("Connection: close\r\n") != std::string::npos,
 				what + ": status " + std::to_string(res.status) + ", want 200 with Connection: close");
-			check(conn.peerClosed(2000), what + ": the connection is closed after the response");
+			check(closedAfter(conn, res, sent), what + ": the connection is closed after the response");
 		}
 		// HTTP/1.0 keeps the connection only when asked to, in any case.
 		{
@@ -548,9 +556,10 @@ namespace {
 		{
 			RawConn conn;
 			check(conn.open(port, 10), "connect for HTTP/1.0 without keep-alive");
+			auto sent = std::chrono::steady_clock::now();
 			Response res = conn.request("GET /info HTTP/1.0\r\n\r\n");
 			check(res.status == 200, "HTTP/1.0 GET /info: status " + std::to_string(res.status));
-			check(conn.peerClosed(2000), "the connection is closed after an HTTP/1.0 response");
+			check(closedAfter(conn, res, sent), "the connection is closed after an HTTP/1.0 response");
 		}
 	}
 

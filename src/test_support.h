@@ -93,6 +93,14 @@ namespace testsupport {
 	// seconds under a sanitizer on a busy machine).
 	const long long kSafetyNetMs = 60000;
 
+	// The service's own deadlines: a request must arrive within 5 s of its
+	// first byte, an idle keep-alive connection is closed after 5 s, and a
+	// response must be taken within 5 s. What a test wants "at once" it
+	// wants before such a deadline, timed from before the action that
+	// starts it: a service that waits for the deadline cannot pass then,
+	// however fast the machine, and a correct one has seconds to spare.
+	const long long kServiceDeadlineMs = 5000;
+
 	// Waits until done() is true, looking every 5 ms, for at most limitMs.
 	// Returns done().
 	template <typename Done>
@@ -330,15 +338,19 @@ namespace testsupport {
 
 		// True once the server has closed the connection (end of stream
 		// without data within timeoutMs). A server that closes with bytes of
-		// ours still unread resets the connection instead, which counts too.
+		// ours still unread resets the connection instead, which counts too
+		// (ECONNRESET, or EPIPE once the end of the stream had arrived).
 		bool peerClosed(int timeoutMs = (int)kSafetyNetMs) {
+			if (!buf_.empty()) {
+				return false;
+			}
 			timeval tv;
 			tv.tv_sec = timeoutMs / 1000;
 			tv.tv_usec = (timeoutMs % 1000) * 1000;
 			setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 			char c;
 			ssize_t n = ::recv(fd_, &c, 1, 0);
-			return n == 0 || (n < 0 && errno == ECONNRESET);
+			return n == 0 || (n < 0 && (errno == ECONNRESET || errno == EPIPE));
 		}
 
 	private:
@@ -356,12 +368,24 @@ namespace testsupport {
 		std::string buf_;
 	};
 
+	// Whether the server closed the connection at once, not at one of its
+	// deadlines: the stream ends (or is reset) before kServiceDeadlineMs
+	// has passed since sent, taken before the request was sent.
+	inline bool closedAtOnce(RawConn& conn, std::chrono::steady_clock::time_point sent) {
+		return conn.peerClosed() && millisSince(sent) < kServiceDeadlineMs;
+	}
+
 	// Whether the server closed the connection right after the response
-	// res: it said so (Connection: close), and nothing but the end of the
-	// stream (or a reset) follows. A server that kept the connection open
-	// would not announce a close.
-	inline bool closedAfter(RawConn& conn, const Response& res) {
-		return res.headers.find("Connection: close\r\n") != std::string::npos && conn.peerClosed();
+	// res to the request sent at sent: it said so (Connection: close), a
+	// request sent after it is not answered, and the stream ends at once.
+	// A server that kept the connection open would answer that request.
+	inline bool closedAfter(RawConn& conn, const Response& res, std::chrono::steady_clock::time_point sent) {
+		if (res.headers.find("Connection: close\r\n") == std::string::npos) {
+			return false;
+		}
+		const std::string probe = "GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		::send(conn.fd(), probe.data(), probe.size(), MSG_NOSIGNAL);
+		return closedAtOnce(conn, sent);
 	}
 
 	// One request on a fresh connection.
