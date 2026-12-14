@@ -156,12 +156,14 @@ namespace {
 		return end;
 	}
 
+#ifdef __linux__
 	// Bytes in a socket's receive queue (SIOCINQ) or not yet acknowledged
 	// by its peer (SIOCOUTQ); -1 if unknown.
 	int queued(int fd, unsigned long request) {
 		int bytes = -1;
 		return ioctl(fd, request, &bytes) == 0 ? bytes : -1;
 	}
+#endif
 
 	// Until everything client sent has reached the server's end
 	// (acknowledged) and the server has read it from there.
@@ -175,21 +177,24 @@ namespace {
 #endif
 	}
 
-	// Watches every connection in fds at once until the server has closed
-	// it (end of stream or reset), for at most limitMs after its start, and
-	// returns how long after its start each one was closed, or -1. Anything
-	// the server sent first is discarded.
+	enum class WaitFor { Close, Reset };
+
+	// Watch all connections together so an early close cannot hide behind
+	// a later one. A stalled reader must never drain its receive buffer:
+	// doing so would let the server finish writing and close normally.
+	// -1 means the deadline passed, -2 a hangup without the expected reset.
 	std::vector<long long> closeTimes(const std::vector<int>& fds,
-		const std::vector<std::chrono::steady_clock::time_point>& starts, long long limitMs) {
+		const std::vector<std::chrono::steady_clock::time_point>& starts, WaitFor want) {
+		const long long limitMs = kDeadlineMs + kDeadlineSlackMs;
 		std::vector<long long> closedAt(fds.size(), -1);
 		for (;;) {
 			std::vector<pollfd> watched;
 			std::vector<size_t> index;
 			for (size_t i = 0; i < fds.size(); ++i) {
-				if (closedAt[i] < 0 && millisSince(starts[i]) < limitMs) {
+				if (closedAt[i] == -1 && millisSince(starts[i]) < limitMs) {
 					pollfd p;
 					p.fd = fds[i];
-					p.events = POLLIN;
+					p.events = want == WaitFor::Reset ? 0 : POLLIN;
 					p.revents = 0;
 					watched.push_back(p);
 					index.push_back(i);
@@ -203,6 +208,14 @@ namespace {
 			}
 			for (size_t k = 0; k < watched.size(); ++k) {
 				if (watched[k].revents == 0) {
+					continue;
+				}
+				if (want == WaitFor::Reset) {
+					int err = 0;
+					socklen_t len = sizeof(err);
+					bool reset = getsockopt(watched[k].fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 &&
+						err == ECONNRESET;
+					closedAt[index[k]] = reset ? millisSince(starts[index[k]]) : -2;
 					continue;
 				}
 				char buf[4096];
@@ -310,7 +323,7 @@ namespace {
 		// once, so that each close is timed on its own: one closed at once
 		// used to pass unseen behind the 5 s waited for the clients checked
 		// before it.
-		std::vector<long long> closedAt = closeTimes(slow, slowStart, kDeadlineMs + kDeadlineSlackMs);
+		std::vector<long long> closedAt = closeTimes(slow, slowStart, WaitFor::Close);
 		for (size_t i = 0; i < slow.size(); ++i) {
 			check(deadlineMet(closedAt[i]), "slow client " + std::to_string(i) + " closed by the server after " +
 				std::to_string(closedAt[i]) + " ms, want " + std::to_string(kDeadlineMs) + " or a little more (-1: not closed)");
@@ -350,13 +363,16 @@ namespace {
 			stalled.push_back(fd);
 			serverEnds.push_back(serverEnd);
 		}
-		// Until the server has answers for each of them that the client does
-		// not take.
+		// A positive send queue alone can just mean an ACK is in flight.
+		// Wait until the server also has no more room to write.
 #ifdef __linux__
 		for (size_t i = 0; i < stalled.size(); ++i) {
 			int fd = stalled[i];
 			int end = serverEnds[i];
-			check(end < 0 || waitUntil([&] { return queued(fd, SIOCINQ) > 0 && queued(end, SIOCOUTQ) > 0; }),
+			check(end < 0 || waitUntil([&] {
+				pollfd writer = { end, POLLOUT, 0 };
+				return queued(fd, SIOCINQ) > 0 && queued(end, SIOCOUTQ) > 0 && poll(&writer, 1, 0) == 0;
+			}, kDeadlineMs),
 				"stalled reader " + std::to_string(i) + ": the server's answers did not pile up");
 		}
 #endif
@@ -379,33 +395,15 @@ namespace {
 
 		// The server gives up on them at the 5 s write deadline and resets
 		// the connections: none is left.
-		std::vector<long long> closedAt = closeTimes(stalled, starts, kDeadlineMs + kDeadlineSlackMs);
+		std::vector<long long> closedAt = closeTimes(stalled, starts, WaitFor::Reset);
 		int after = -1;
 		check(waitServerConnections(port, 0, after), "the server still holds " + std::to_string(after) +
 			" connections after the stalled readers' deadline");
 		for (size_t i = 0; i < stalled.size(); ++i) {
-			check(closedAt[i] >= 0 && closedAt[i] < kDeadlineMs + kDeadlineSlackMs, "stalled reader " + std::to_string(i) +
-				" closed by the server after " + std::to_string(closedAt[i]) + " ms (-1: not closed)");
+			check(deadlineMet(closedAt[i]), "stalled reader " + std::to_string(i) +
+				": connection reset after " + std::to_string(closedAt[i]) + " ms (-1: timeout, -2: no reset)");
 			::close(stalled[i]);
 		}
-	}
-
-	// When, in ms after start, the connection of fd was reset by its peer;
-	// -1 if it was not within limitMs. Nothing is read from fd.
-	long long resetAfter(int fd, std::chrono::steady_clock::time_point start, long long limitMs) {
-		while (millisSince(start) < limitMs) {
-			pollfd p;
-			p.fd = fd;
-			p.events = 0;
-			p.revents = 0;
-			if (poll(&p, 1, 20) > 0 && (p.revents & (POLLERR | POLLHUP)) != 0) {
-				int err = 0;
-				socklen_t len = sizeof(err);
-				getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
-				return err == ECONNRESET ? millisSince(start) : -1;
-			}
-		}
-		return -1;
 	}
 
 	// A client that does not read its answers is given up on after 5 s,
@@ -485,10 +483,10 @@ namespace {
 				check(there, what + ": the send queue should hold nearly all the answers");
 			}
 
-			long long ms = resetAfter(fd, start, kDeadlineMs + kDeadlineSlackMs);
+			long long ms = closeTimes({fd}, {start}, WaitFor::Reset).front();
 			std::cout << what << ": connection reset after " << ms << " ms" << std::endl;
 			check(deadlineMet(ms), what + ": connection reset after " + std::to_string(ms) + " ms, want " +
-				std::to_string(kDeadlineMs) + " or a little more (-1: not reset)");
+				std::to_string(kDeadlineMs) + " or a little more (-1: timeout, -2: no reset)");
 			int after = -1;
 			check(waitServerConnections(port, 0, after), what + ": the server still holds " + std::to_string(after) + " connections");
 			::close(fd);
