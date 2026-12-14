@@ -119,7 +119,11 @@ namespace testsupport {
 	inline std::vector<int> openFds() {
 		std::vector<int> fds;
 		DIR* dir = opendir("/proc/self/fd");
+		if (dir == nullptr && errno == ENOENT) {
+			dir = opendir("/dev/fd");
+		}
 		if (dir == nullptr) {
+			check(false, "cannot enumerate open descriptors: " + std::string(strerror(errno)));
 			return fds;
 		}
 		int own = dirfd(dir);
@@ -134,19 +138,19 @@ namespace testsupport {
 		return fds;
 	}
 
-	// Connections the server in this process holds on port: its ends of
-	// TCP connections, whose local port is port (the listening socket has
-	// no peer). Unlike a count of all descriptors, this does not depend on
-	// when the clients' own ends were closed.
+	// Count the service's sockets on this local port except the listener.
+	// A client reset can make getpeername fail before the server cancels
+	// the waiter and closes its descriptor. Count that socket until close.
 	inline int serverConnections(int port) {
 		int count = 0;
 		for (int fd : openFds()) {
 			sockaddr_in local;
 			socklen_t len = sizeof(local);
-			sockaddr_in peer;
-			socklen_t peerLen = sizeof(peer);
+			int listening = 0;
+			socklen_t optLen = sizeof(listening);
 			if (getsockname(fd, (sockaddr*)&local, &len) == 0 && local.sin_family == AF_INET &&
-				ntohs(local.sin_port) == port && getpeername(fd, (sockaddr*)&peer, &peerLen) == 0) {
+				ntohs(local.sin_port) == port && getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &optLen) == 0 &&
+				listening == 0) {
 				++count;
 			}
 		}

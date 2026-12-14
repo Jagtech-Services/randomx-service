@@ -40,11 +40,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // kept for 600 s instead of 5 s), so it runs out of descriptors exactly
 // once, and the test waits for what the service does: for it to have
 // failed to accept several times (Service::acceptFailures), and for it to
-// log that it accepts again once the limit is raised.
+// log recovery and clear the failure count once the limit is raised.
 
 #include "test_support.h"
 
-#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -118,19 +117,6 @@ namespace {
 		return 0;
 	}
 
-	int openDescriptors() {
-		int count = 0;
-		DIR* dir = opendir("/proc/self/fd");
-		if (dir == nullptr) {
-			return -1;
-		}
-		while (readdir(dir) != nullptr) {
-			++count;
-		}
-		closedir(dir);
-		return count - 3; // ".", ".." and the directory itself
-	}
-
 	// The limit is only a safety net.
 	std::string readLine(int fd, long long timeoutMs = kSafetyNetMs) {
 		std::string line;
@@ -153,26 +139,6 @@ namespace {
 			line += c;
 		}
 		return line;
-	}
-
-	// Sockets of the service's connections on port, whatever their state:
-	// every socket on that local port but the listening one. One the
-	// service has not closed yet would be freed after the limit is set,
-	// letting it accept once more and run into the limit a second time.
-	int serviceSockets(int port) {
-		int count = 0;
-		for (int fd : openFds()) {
-			sockaddr_in local;
-			socklen_t len = sizeof(local);
-			int listening = 0;
-			socklen_t optLen = sizeof(listening);
-			if (getsockname(fd, (sockaddr*)&local, &len) == 0 && local.sin_family == AF_INET &&
-				ntohs(local.sin_port) == port && getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &optLen) == 0 &&
-				listening == 0) {
-				++count;
-			}
-		}
-		return count;
 	}
 
 	// What the service logged so far. pread leaves the offset that the
@@ -251,12 +217,13 @@ int main(int argc, char** argv) {
 	// Leave the service room for a few connections only, once it has
 	// closed all of its earlier ones.
 	int sockets = -1;
-	check(waitUntil([&] { sockets = serviceSockets(port); return sockets == 0; }),
+	bool drained = waitServerConnections(port, 0, sockets);
+	check(drained,
 		"the service closed its connections before the limit is lowered: " + std::to_string(sockets) + " left");
 	rlimit original;
 	getrlimit(RLIMIT_NOFILE, &original);
 	rlimit low = original;
-	low.rlim_cur = (rlim_t)(openDescriptors() + 6);
+	low.rlim_cur = static_cast<rlim_t>(openFds().size() + 6);
 	setrlimit(RLIMIT_NOFILE, &low);
 
 	ssize_t sent = write(toChild[1], "go\n", 3);
@@ -273,7 +240,10 @@ int main(int argc, char** argv) {
 	// connections and says so.
 	setrlimit(RLIMIT_NOFILE, &original);
 	const std::string recovered = "accepting connections again after ";
-	waitUntil([&] { return logged(log).find(recovered) != std::string::npos || server.returned(); });
+	// The accept loop logs recovery before clearing the failure counter.
+	waitUntil([&] {
+		return server.returned() || (service.acceptFailures() == 0 && logged(log).find(recovered) != std::string::npos);
+	});
 	const std::string loggedAll = logged(log);
 	fflush(stderr);
 	dup2(savedStderr, 2);
