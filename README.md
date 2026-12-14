@@ -26,7 +26,7 @@ Each slot is `empty`, `building` or `ready`, and holds one seed. `POST /seed` wi
 
 * hashes with the seeds in the other slots are served as usual;
 * a hash with the seed being built (or waiting to be built), or with the seed the slot held before, is answered `422` at once: no hash waits for a build. Before the first seed has been built every hash is answered `403`, also while that first build is under way;
-* another `POST /seed` with the same seed waits for that build instead of starting a second one; a `POST /seed` with yet another seed is built after it. A client that gives up on a waiting `POST /seed` does not stop the build, and its connection is closed about a second after it has left, not kept until the build ends.
+* another `POST /seed` with the same seed waits for that build instead of starting a second one; a `POST /seed` with yet another seed is built after it. A client that gives up on a waiting `POST /seed` does not stop the build; its connection is closed and its request forgotten about a second after it has left, not kept until the build ends.
 
 A client that gets a `403` or `422` sends the seed with `POST /seed`, which joins the build in progress (or starts one) and returns once the seed is ready, and then retries the hash. go-xmr-lib does this by itself from version 1.2.0, which gives a `POST /seed` 2 minutes and a hash 10 seconds.
 
@@ -99,7 +99,7 @@ Supported options:
   -help              Display this message
 ```
 
-The service keeps no state and handles no signals: `SIGTERM` or `SIGINT` ends it at once, also in the middle of a build. Requests in flight then end with a connection error, a waiting `POST /seed` included, and a restarted service holds no seed until one is sent (every hash is a `403` until then). Clients are expected to retry; go-xmr-lib sends the seed again after a `403`.
+The service keeps no state and handles no signals: `SIGTERM` or `SIGINT` ends it at once, also in the middle of a build. A signal that is ignored when the service starts stays ignored: a program a non-interactive shell starts in the background (`randomx-service &` in a script) inherits `SIGINT` ignored, so stop that one with `SIGTERM`. Requests in flight then end with a connection error, a waiting `POST /seed` included, and a restarted service holds no seed until one is sent (every hash is a `403` until then). Clients are expected to retry; go-xmr-lib sends the seed again after a `403`.
 
 `-log` writes one line for each request: the client's address, the method and the path (percent-decoded) in double quotes, the status, the size of the response body and the `Referer` in double quotes. In the two quoted fields every byte outside printable ASCII, the double quote and the backslash are written as `\xHH`, so a request cannot add a line to the log or end a field early.
 
@@ -112,7 +112,7 @@ cd build
 ctest --output-on-failure
 ```
 
-The tests start the real HTTP server in-process in cache-only (light) mode, so they need no dataset memory:
+The tests start the real HTTP server in-process in cache-only (light) mode, so they need no dataset memory. They do not depend on how fast the machine is: they wait for what they can observe (a counter in `GET /info`, the state and queues of the server's sockets, which are in the test's own process, or a build or hash held by a test hook of `randomx::Service`; the hooks are not reachable over HTTP), and a wait gives up only after a safety net of a minute or more. Something that must happen at once must happen while a build or hash is still held, or before one of the service's 5-second deadlines, timed from before the request was sent. Each server listens on a port the kernel chose. The tests are:
 
 * `algorithm_reference_vectors`: the RandomX v1 and v2 reference vectors for every way of selecting a variant;
 * `reseed_deadlock_regression`: concurrent `/seed` requests for different new seeds;
