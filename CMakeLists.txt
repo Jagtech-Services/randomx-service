@@ -127,7 +127,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|C
   add_executable(randomx-service-test-http_client src/test_http_client.cpp)
   set_target_properties(randomx-service-test-http_client PROPERTIES
     CXX_STANDARD 11
-    LINK_FLAGS "-Wl,--wrap=connect,--wrap=close,--wrap=poll")
+    LINK_FLAGS "-Wl,--wrap=connect,--wrap=close,--wrap=poll,--wrap=__poll_chk")
   target_link_libraries(randomx-service-test-http_client PRIVATE ${CMAKE_THREAD_LIBS_INIT})
   add_test(NAME http_client COMMAND randomx-service-test-http_client)
   set_tests_properties(http_client PROPERTIES TIMEOUT 30)

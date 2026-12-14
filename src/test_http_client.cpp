@@ -52,6 +52,9 @@ namespace {
 
 extern "C" int __real_close(int);
 extern "C" int __real_poll(pollfd*, nfds_t, int);
+#ifdef __GLIBC__
+extern "C" int __real___poll_chk(pollfd*, nfds_t, int, size_t);
+#endif
 
 extern "C" int __wrap_connect(int fd, const sockaddr*, socklen_t) {
 	trace.client = fd;
@@ -71,13 +74,27 @@ extern "C" int __wrap_close(int fd) {
 	return __real_close(fd);
 }
 
-extern "C" int __wrap_poll(pollfd* fds, nfds_t count, int timeout) {
+static int observedTimeout(pollfd* fds, nfds_t count, int timeout) {
 	if (count == 1 && fds[0].fd == trace.client && fds[0].events == POLLIN) {
 		trace.waits.push_back(timeout);
-		return __real_poll(fds, count, 0);
+		return 0;
 	}
-	return __real_poll(fds, count, timeout);
+	return timeout;
 }
+
+extern "C" int __wrap_poll(pollfd* fds, nfds_t count, int timeout) {
+	return __real_poll(fds, count, observedTimeout(fds, count, timeout));
+}
+
+#ifdef __GLIBC__
+// With _FORTIFY_SOURCE and optimization, glibc replaces poll() with
+// __poll_chk(). Cover both paths so sanitizer builds exercise the same
+// client read timeout assertion as Release builds.
+extern "C" int __wrap___poll_chk(pollfd* fds, nfds_t count, int timeout,
+		size_t size) {
+	return __real___poll_chk(fds, count, observedTimeout(fds, count, timeout), size);
+}
+#endif
 
 static bool refusedConnection() {
 	httplib::Client client("127.0.0.1", 80);
