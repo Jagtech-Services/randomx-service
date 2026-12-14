@@ -121,3 +121,14 @@ if(UNIX)
     set_tests_properties(${test_name} PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
   endforeach()
 endif()
+
+# GNU ld and lld support --wrap. Only the test executable redirects calls.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+  add_executable(randomx-service-test-http_client src/test_http_client.cpp)
+  set_target_properties(randomx-service-test-http_client PROPERTIES
+    CXX_STANDARD 11
+    LINK_FLAGS "-Wl,--wrap=connect,--wrap=close,--wrap=poll")
+  target_link_libraries(randomx-service-test-http_client PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+  add_test(NAME http_client COMMAND randomx-service-test-http_client)
+  set_tests_properties(http_client PROPERTIES TIMEOUT 30)
+endif()

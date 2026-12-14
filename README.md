@@ -112,10 +112,11 @@ cd build
 ctest --output-on-failure
 ```
 
-The tests run the HTTP server in-process and hash in light mode. They wait for observable changes such as a counter in `GET /info`, the state of a socket or a test hook holding a build or hash. These hooks are unavailable over HTTP. Tests check that other requests complete while the hook is held or before the relevant server deadline. Individual waits and the test suite have timeouts so a stalled test fails. Each server listens on a port the kernel chose.
+The service tests run the HTTP server in-process and hash in light mode. They wait for observable changes such as a counter in `GET /info`, the state of a socket or a test hook holding a build or hash. These hooks are unavailable over HTTP. Tests check that other requests complete while the hook is held or before the relevant server deadline. Individual waits and the test suite have timeouts so a stalled test fails. Each server listens on a port the kernel chose.
 
 The tests cover these cases.
 
+* `http_client` checks that the test client closes a failed connection once and honors read timeouts on both single and repeated requests. This Linux test uses linker wrappers with GCC or Clang and needs no server.
 * `algorithm_reference_vectors`: the RandomX v1 and v2 reference vectors for every way of selecting a variant;
 * `reseed_deadlock_regression`: concurrent `/seed` requests for different new seeds;
 * `reseed_keepalive`: a client hashing over one keep-alive connection is served without interruption while another seed is built;
