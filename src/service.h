@@ -115,7 +115,8 @@ namespace randomx {
 		void setKeepAliveTimeout(int seconds);
 
 		// POST /seed requests waiting for a build that is queued or
-		// running. For tests and diagnostics.
+		// running (a request whose client has gone is dropped from it). For
+		// tests and diagnostics.
 		size_t waitingSeedRequests() const;
 
 		// Builds run this much lower in priority than hashing: on Linux the

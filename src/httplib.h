@@ -334,9 +334,13 @@ struct Response {
   // its client: from now on the server closes the connection once the
   // client has gone (as client_gone() tells) and the response has waited
   // CPPHTTPLIB_WATCH_AFTER_MSECOND. The function defer() returned may
-  // still be called afterwards and then sends nothing. Only valid inside
-  // a Server handler, after defer().
-  void close_when_client_gone();
+  // still be called afterwards and then sends nothing. on_closed, if
+  // given, runs when the connection is closed for that reason (on the
+  // server's polling thread, with no lock of the server held, right before
+  // the socket is closed), so the caller can drop whatever it keeps for the
+  // response: nobody will read it. It does not run if the response is
+  // completed first. Only valid inside a Server handler, after defer().
+  void close_when_client_gone(std::function<void()> on_closed = nullptr);
 
   Response()
       : status(-1), content_provider_resource_length(0), exchange_(nullptr),
@@ -3273,6 +3277,9 @@ public:
   // The connection was closed because the client had gone.
   bool client_left;
   std::chrono::steady_clock::time_point watched_since;
+  // See Response::close_when_client_gone. Set before the exchange is
+  // watched; then used by the polling thread only.
+  std::function<void()> on_client_left;
   Request req;
   Response res;
   bool last_connection;
@@ -3290,8 +3297,9 @@ inline bool Response::client_gone() const {
   return !conn->end_of_stream && detail::peer_closed(conn->sock);
 }
 
-inline void Response::close_when_client_gone() {
+inline void Response::close_when_client_gone(std::function<void()> on_closed) {
   assert(exchange_ != nullptr && deferred_);
+  exchange_->on_client_left = std::move(on_closed);
   detail::ServerExchange::watch(exchange_->shared_from_this());
 }
 
@@ -3913,8 +3921,9 @@ inline void Server::watch(const std::shared_ptr<detail::ServerExchange> &ex) {
 // and until then its connection stays open: with clients that give up
 // sooner than their responses take, and ask again on a new connection,
 // those add up to the descriptor limit. The exchange itself stays with
-// whoever completes it; its response is then sent nowhere. Runs on the
-// polling thread.
+// whoever completes it, and its response is then sent nowhere, unless the
+// exchange's on_client_left lets its owner drop it. Runs on the polling
+// thread.
 inline void Server::close_watched_connections() {
   if (!watching_) { return; }
   auto now = std::chrono::steady_clock::now();
@@ -3922,6 +3931,7 @@ inline void Server::close_watched_connections() {
   next_watch_ =
       now + std::chrono::milliseconds(CPPHTTPLIB_WATCH_INTERVAL_MSECOND);
   std::vector<detail::ServerConnection *> gone;
+  std::vector<std::shared_ptr<detail::ServerExchange>> left;
   {
     std::lock_guard<std::mutex> lock(watch_mutex_);
     for (auto it = watched_.begin(); it != watched_.end();) {
@@ -3939,6 +3949,7 @@ inline void Server::close_watched_connections() {
             ex->conn = nullptr;
             ex->client_left = true;
             gone.push_back(conn);
+            if (ex->on_client_left) { left.push_back(ex); }
           } else {
             keep = true;
           }
@@ -3947,6 +3958,14 @@ inline void Server::close_watched_connections() {
       it = keep ? std::next(it) : watched_.erase(it);
     }
     if (watched_.empty()) { watching_ = false; }
+  }
+  // Their owners let go of the exchanges first (which are held here, so
+  // that none is destroyed inside its own callback): once a connection is
+  // seen closed, what was kept for its response is gone too.
+  for (auto &ex : left) {
+    std::function<void()> on_closed;
+    on_closed.swap(ex->on_client_left);
+    on_closed();
   }
   for (auto conn : gone) { close_connection(conn); }
 }

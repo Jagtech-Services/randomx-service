@@ -702,18 +702,22 @@ namespace randomx {
 					return;
 				}
 				httplib::Response* out = &res;
+				SeedSlots* slots = &data_->slots_;
 				// A seed that is not resident is built by the slot builder;
 				// this request is answered when that build is done (or
 				// joins a build of the same seed already queued or
 				// running). No thread waits for it.
-				auto result = data_->slots_.seed(std::string(body.data(), body.size()), [out]() -> SeedSlots::SeedCallback {
+				auto result = data_->slots_.seed(std::string(body.data(), body.size()), [out, slots](uint64_t waiter) -> SeedSlots::SeedCallback {
 					std::function<void()> done = out->defer();
 					// A build can take longer than a client waits (go-xmr-lib
 					// 1.1.0 gives up after 10 s and sends the seed again
 					// with its next call): the connection of a client that
-					// has gone is closed then, not when the build is done.
-					// The build itself goes on.
-					out->close_when_client_gone();
+					// has gone is closed then, not when the build is done,
+					// and the request is dropped from the build's waiters,
+					// so that clients that keep coming and going hold
+					// neither descriptors nor memory until it is done. The
+					// build itself goes on.
+					out->close_when_client_gone([slots, waiter]() { slots->cancelWaiter(waiter); });
 					return [out, done](bool ok) {
 						out->status = ok ? 204 : 500;
 						done();

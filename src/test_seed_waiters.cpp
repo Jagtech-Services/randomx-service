@@ -32,17 +32,24 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // connection of a client that has gone used to stay open in the service
 // until the build was done, so during one build such clients added up
 // towards the descriptor limit. It is now closed within about a second of
-// the client leaving; the build goes on, and clients still waiting are
-// answered as before.
+// the client leaving, and the request is dropped from the build's waiters
+// then too: it used to stay there, with its request and response, until
+// the build was done, so clients that kept coming and going still added up
+// in memory. The build goes on, and clients still waiting are answered as
+// before.
+//
+// The test waits for what it can observe: the requests the service has
+// attached to builds (Service::waitingSeedRequests), the connections it
+// holds, and builds held by the build hook. Nothing depends on how fast
+// the machine is.
 
 #include "test_support.h"
-
-#include <dirent.h>
 
 #include <condition_variable>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -61,16 +68,16 @@ namespace {
 			++builds_;
 			building_ = seedHex;
 			cond_.notify_all();
-			cond_.wait_for(lock, std::chrono::seconds(100), [&] { return released_ == seedHex; });
+			cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return released_.count(seedHex) > 0; });
 			building_.clear();
 		}
 		bool waitBuilding(const std::string& seedHex) {
 			std::unique_lock<std::mutex> lock(mutex_);
-			return cond_.wait_for(lock, std::chrono::seconds(60), [&] { return building_ == seedHex; });
+			return cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return building_ == seedHex; });
 		}
 		void release(const std::string& seedHex) {
 			std::lock_guard<std::mutex> lock(mutex_);
-			released_ = seedHex;
+			released_.insert(seedHex);
 			cond_.notify_all();
 		}
 		int builds() {
@@ -81,53 +88,9 @@ namespace {
 		std::mutex mutex_;
 		std::condition_variable cond_;
 		std::string building_;
-		std::string released_;
+		std::set<std::string> released_;
 		int builds_;
 	};
-
-	int openDescriptors() {
-		int count = 0;
-		DIR* dir = opendir("/proc/self/fd");
-		if (dir == nullptr) {
-			return -1;
-		}
-		while (readdir(dir) != nullptr) {
-			++count;
-		}
-		closedir(dir);
-		return count - 3;
-	}
-
-	// Once it has not changed for 200 ms: connections closed by earlier
-	// requests may still be closing on the server's side.
-	int stableDescriptors() {
-		int last = openDescriptors();
-		int same = 0;
-		auto start = std::chrono::steady_clock::now();
-		while (same < 4 && millisSince(start) < 5000) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-			int now = openDescriptors();
-			same = now == last ? same + 1 : 0;
-			last = now;
-		}
-		return last;
-	}
-
-	// Waits until the number of open descriptors is `want` (true), or
-	// limitMs have passed (false).
-	bool waitDescriptors(int want, long long limitMs, int& last) {
-		auto start = std::chrono::steady_clock::now();
-		for (;;) {
-			last = openDescriptors();
-			if (last == want) {
-				return true;
-			}
-			if (millisSince(start) >= limitMs) {
-				return false;
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(20));
-		}
-	}
 
 	// Sends a request together with the end of the stream (one segment).
 	bool sendAndHalfClose(RawConn& conn, const std::string& request) {
@@ -143,10 +106,12 @@ namespace {
 		return ::shutdown(conn.fd(), SHUT_WR) == 0;
 	}
 
+	const char* const kKeyC = "test key 002";
+
 }
 
 int main() {
-	startWatchdog(200, "seed_waiters");
+	startWatchdog(240, "seed_waiters");
 	Server server(1, lightFlags(), 2);
 	BuildGate gate;
 	server.service().setBuildHook([&gate](size_t slot, const std::string& seedHex) { gate.hook(slot, seedHex); });
@@ -155,14 +120,17 @@ int main() {
 		return 2;
 	}
 	port = server.port();
-	const std::string a = toHex(kKeyA), b = toHex(kKeyB);
+	randomx::Service& service = server.service();
+	const std::string a = toHex(kKeyA), b = toHex(kKeyB), c = toHex(kKeyC);
 	gate.release(a);
 	check(oneShot(port, seedRequest(kKeyA)).status == 204, "POST /seed A");
+	int held = -1;
+	check(waitServerConnections(port, 0, held), "the service still holds " + std::to_string(held) +
+		" connections after POST /seed A");
 
-	int before = stableDescriptors();
-
-	// The build of B is held. One client waits for it to the end, one has
-	// closed its sending side with its request and still reads the answer.
+	// The build of B is held, and C is queued behind it. One client waits
+	// for B to the end, one has closed its sending side with its request and
+	// still reads the answer.
 	RawConn staying;
 	check(staying.open(port, 120), "connect the client that stays");
 	check(staying.send(seedRequest(kKeyB)), "POST /seed B from the client that stays");
@@ -171,26 +139,28 @@ int main() {
 	check(halfClosed.open(port, 120), "connect the client that half-closes");
 	check(sendAndHalfClose(halfClosed, seedRequest(kKeyB)), "POST /seed B with a half-close");
 
-	// 40 clients join the build and give up: half of them close, half
-	// reset their connections. Each waits until the service has read its
-	// request; a close that arrives with the request is taken for a
-	// half-close (see above).
+	// 40 clients join the builds and give up: half of them join B (being
+	// built), half C (queued); half of them close, half reset their
+	// connections. They leave only once the service has read every
+	// request and attached it to its build: a close that arrives with an
+	// unread request is taken for a half-close (see above).
 	const int kLeaving = 40;
 	std::vector<std::unique_ptr<RawConn>> leaving;
 	for (int i = 0; i < kLeaving; ++i) {
 		std::unique_ptr<RawConn> conn(new RawConn());
 		check(conn->open(port, 120), "connect leaving client " + std::to_string(i));
-		check(conn->send(seedRequest(kKeyB)), "POST /seed B from leaving client " + std::to_string(i));
+		check(conn->send(seedRequest(i % 2 == 0 ? kKeyB : kKeyC)), "POST /seed from leaving client " + std::to_string(i));
 		leaving.push_back(std::move(conn));
 	}
 	const int clients = 2 + kLeaving;
-	int held = 0;
-	check(waitDescriptors(before + 2 * clients, 5000, held), "the service holds " + std::to_string(held - before - clients) +
-		" connections, want " + std::to_string(clients));
-	std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	size_t waiting = 0;
+	check(waitUntil([&] { waiting = service.waitingSeedRequests(); return waiting == (size_t)clients; }),
+		std::to_string(waiting) + " POST /seed requests attached to the builds, want " + std::to_string(clients));
+	held = serverConnections(port);
+	check(held == clients, "the service holds " + std::to_string(held) + " connections, want " + std::to_string(clients));
 	auto left = std::chrono::steady_clock::now();
 	for (int i = 0; i < kLeaving; ++i) {
-		if (i % 2 == 1) {
+		if (i % 4 >= 2) {
 			linger reset;
 			reset.l_onoff = 1;
 			reset.l_linger = 0;
@@ -199,34 +169,43 @@ int main() {
 		leaving[i]->close();
 	}
 
-	// The service closes their connections while the build is still held:
-	// what is left are the two clients that wait, with a descriptor on
-	// either side each.
-	int now = 0;
-	bool closed = waitDescriptors(before + 4, 5000, now);
-	std::cout << "descriptors: " << before << " before, " << held << " with " << clients << " clients waiting, " << now << " "
-		<< millisSince(left) << " ms after " << kLeaving << " of them left (the build is held)" << std::endl;
-	check(closed, "the service still holds " + std::to_string(now - before - 2) + " connections " + std::to_string(millisSince(left)) +
+	// The service closes their connections while the build is still held,
+	// and drops their requests from the builds' waiters before it closes
+	// each connection: what is left are the two clients that wait.
+	int now = -1;
+	bool closed = waitServerConnections(port, 2, now);
+	waiting = service.waitingSeedRequests();
+	std::cout << "connections held: " << clients << " with every client waiting, " << now << " " << millisSince(left)
+		<< " ms after " << kLeaving << " of them left (the build is held); requests waiting: " << waiting << std::endl;
+	check(closed, "the service still holds " + std::to_string(now) + " connections " + std::to_string(millisSince(left)) +
 		" ms after " + std::to_string(kLeaving) + " clients left, want 2");
+	check(waiting == 2, std::to_string(waiting) + " POST /seed requests still attached to the builds after " +
+		std::to_string(kLeaving) + " of their clients left, want 2");
 	check(gate.builds() == 2, std::to_string(gate.builds()) + " builds started, want 2 (A and B)");
 
-	// It still answers, and the build was not given up: the two clients
-	// that wait get their 204 when it is done, and no second build of B
-	// is started for them or for a client that asks later.
+	// It still answers, and the builds were not given up: the two clients
+	// that wait get their 204 when B is done, C is built after it although
+	// nobody waits for it any more, and no second build of B is started for
+	// them or for a client that asks later.
 	check(oneShot(port, httpGet("/info", false), 30).status == 200, "GET /info while the build is held");
 	gate.release(b);
 	Response res = staying.read();
 	check(res.status == 204, "the client that stayed: status " + std::to_string(res.status) + ", want 204");
 	res = halfClosed.read();
 	check(res.status == 204, "the client that half-closed with its request: status " + std::to_string(res.status) + ", want 204");
+	check(gate.waitBuilding(c), "build of C started after B");
+	gate.release(c);
+	check(oneShot(port, seedRequest(kKeyC)).status == 204, "POST /seed C, which joins its build");
 	check(oneShot(port, seedRequest(kKeyB)).status == 204, "POST /seed B once it is built");
-	check(gate.builds() == 2, std::to_string(gate.builds()) + " builds started in the end, want 2 (A and B)");
+	check(gate.builds() == 3, std::to_string(gate.builds()) + " builds started in the end, want 3 (A, B and C)");
 	Response hash = oneShot(port, hashRequest(kKeyB), 60);
 	check(hash.status == 200 && hash.body == kHashB, "hash with B: status " + std::to_string(hash.status));
+	check(service.waitingSeedRequests() == 0, std::to_string(service.waitingSeedRequests()) +
+		" POST /seed requests waiting in the end, want 0");
 
 	staying.close();
 	halfClosed.close();
-	check(waitDescriptors(before, 5000, now), std::to_string(now) + " descriptors in the end, " + std::to_string(before) + " before");
+	check(waitServerConnections(port, 0, now), std::to_string(now) + " connections held in the end, want 0");
 
 	server.stop();
 	if (failures() != 0) {

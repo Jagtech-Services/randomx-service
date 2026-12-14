@@ -299,7 +299,7 @@ namespace randomx {
 		}
 		for (auto& request : pending) {
 			for (auto& waiter : request->waiters) {
-				waiter(false);
+				waiter.second(false);
 			}
 		}
 	}
@@ -432,7 +432,7 @@ namespace randomx {
 			}
 			if (stopping_) {
 				// Shutting down: no new builds. Answered below, unlocked.
-				refused = makeWaiter();
+				refused = makeWaiter(++nextWaiter_);
 			}
 			else {
 				// Being built, or queued: wait for that build instead of
@@ -445,7 +445,8 @@ namespace randomx {
 					queue_.push_back(request);
 					queued = true;
 				}
-				request->waiters.push_back(makeWaiter());
+				uint64_t waiter = ++nextWaiter_;
+				request->waiters[waiter] = makeWaiter(waiter);
 			}
 		}
 		if (refused) {
@@ -455,6 +456,30 @@ namespace randomx {
 			work_.notify_one();
 		}
 		return SeedResult::Pending;
+	}
+
+	void SeedSlots::cancelWaiter(uint64_t waiter) {
+		// Destroyed unlocked: it may hold the last reference to its
+		// request's state.
+		SeedCallback removed;
+		std::lock_guard<std::mutex> lock(mutex_);
+		auto take = [&](const std::shared_ptr<BuildRequest>& request) {
+			auto it = request->waiters.find(waiter);
+			if (it == request->waiters.end()) {
+				return false;
+			}
+			removed.swap(it->second);
+			request->waiters.erase(it);
+			return true;
+		};
+		if (building_ && take(building_)) {
+			return;
+		}
+		for (const auto& queued : queue_) {
+			if (take(queued)) {
+				return;
+			}
+		}
 	}
 
 	size_t SeedSlots::waiting() {
@@ -494,7 +519,7 @@ namespace randomx {
 			std::shared_ptr<BuildRequest> request = queue_.front();
 			queue_.pop_front();
 
-			std::vector<SeedCallback> waiters;
+			Waiters waiters;
 			int resident = findReady(request->seedHex);
 			if (resident >= 0) {
 				// Cannot normally happen (seed() never queues a resident
@@ -504,8 +529,9 @@ namespace randomx {
 				waiters.swap(request->waiters);
 				lock.unlock();
 				for (auto& waiter : waiters) {
-					waiter(true);
+					waiter.second(true);
 				}
+				waiters.clear();
 				lock.lock();
 				continue;
 			}
@@ -575,8 +601,9 @@ namespace randomx {
 				logLine(msg.str());
 			}
 			for (auto& waiter : waiters) {
-				waiter(ok);
+				waiter.second(ok);
 			}
+			waiters.clear();
 			lock.lock();
 		}
 	}

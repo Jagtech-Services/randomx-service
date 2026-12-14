@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -72,10 +73,11 @@ namespace randomx {
 		// failed or the service is stopping (false). Runs on the builder
 		// thread (or the thread that stops the SeedSlots) without locks.
 		typedef std::function<void(bool ok)> SeedCallback;
-		// Creates the SeedCallback for a request that has to wait. Only
-		// called when the seed is not resident, under the slots lock; it must
-		// not call back into SeedSlots.
-		typedef std::function<SeedCallback()> WaitFactory;
+		// Creates the SeedCallback for a request that has to wait, which
+		// cancelWaiter(waiter) removes again. Only called when the seed is
+		// not resident, under the slots lock; it must not call back into
+		// SeedSlots.
+		typedef std::function<SeedCallback(uint64_t waiter)> WaitFactory;
 		// Test hook: runs on the builder thread right before a slot is
 		// built, after the victim has been drained.
 		typedef std::function<void(size_t slot, const std::string& seedHex)> BuildHook;
@@ -156,6 +158,10 @@ namespace randomx {
 		// from makeWaiter to the seed's build (starting one if none is
 		// queued or running for that seed) and returns Pending.
 		SeedResult seed(const std::string& seed, const WaitFactory& makeWaiter);
+		// Removes a callback that seed() attached, if it has not been called
+		// yet: its client has gone. The build is not affected. May be called
+		// from any thread, also after the build is done.
+		void cancelWaiter(uint64_t waiter);
 		// Callbacks attached to builds that are queued or running.
 		size_t waiting();
 
@@ -190,10 +196,13 @@ namespace randomx {
 			unsigned pins = 0;
 		};
 
+		// Waiters by id: in the order they came.
+		typedef std::map<uint64_t, SeedCallback> Waiters;
+
 		struct BuildRequest {
 			std::string seed;
 			std::string seedHex;
-			std::vector<SeedCallback> waiters;
+			Waiters waiters;
 		};
 
 		int findReady(const std::string& seedHex) const;
@@ -224,6 +233,7 @@ namespace randomx {
 		std::shared_ptr<BuildRequest> building_;
 		size_t current_ = 0;
 		uint64_t clock_ = 0;
+		uint64_t nextWaiter_ = 0;
 		uint64_t builds_ = 0;
 		uint64_t lastBuildMs_ = 0;
 		bool stopping_ = false;
