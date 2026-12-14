@@ -158,18 +158,46 @@ namespace testsupport {
 		return waitUntil([&] { last = serverConnections(port); return last == want; }, limitMs);
 	}
 
+	// The server's end of the connection whose client end is fd. The
+	// service runs in this process, so that is one of its own sockets: the
+	// one whose peer is fd's local address. -1 if there is none (yet).
+	inline int serverEndOf(int fd) {
+		sockaddr_in local;
+		socklen_t len = sizeof(local);
+		if (getsockname(fd, (sockaddr*)&local, &len) != 0) {
+			return -1;
+		}
+		for (int other : openFds()) {
+			sockaddr_in peer;
+			socklen_t peerLen = sizeof(peer);
+			if (other != fd && getpeername(other, (sockaddr*)&peer, &peerLen) == 0 && peer.sin_family == AF_INET &&
+				peer.sin_port == local.sin_port && peer.sin_addr.s_addr == local.sin_addr.s_addr) {
+				return other;
+			}
+		}
+		return -1;
+	}
+
+#ifdef __linux__
+	// A socket's TCP state (TCP_ESTABLISHED, TCP_CLOSE_WAIT, ...), -1 if it
+	// cannot be read.
+	inline int tcpState(int fd) {
+		tcp_info info;
+		socklen_t len = sizeof(info);
+		if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0) {
+			return -1;
+		}
+		return info.tcpi_state;
+	}
+#endif
+
 	// Whether the peer of a connected socket has closed or reset the
 	// connection (what has arrived before is not read). On Linux from the
 	// socket's TCP state, which is exact also while unread data is queued;
 	// elsewhere from poll.
 	inline bool peerHasClosed(int fd) {
 #ifdef __linux__
-		tcp_info info;
-		socklen_t len = sizeof(info);
-		if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0) {
-			return true;
-		}
-		return info.tcpi_state != TCP_ESTABLISHED;
+		return tcpState(fd) != TCP_ESTABLISHED;
 #else
 		pollfd p;
 		p.fd = fd;

@@ -33,12 +33,21 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // clients time out too. Clients that are still connected are answered
 // however long they waited, and so is a client that closed its sending
 // side together with its request, or with requests it pipelined.
+//
+// The single hash worker is held by the service's hash hook while requests
+// queue behind it, so what the worker does with them does not depend on how
+// long a hash takes: the test lets it go once the requests are queued, are
+// older than the 1 s after which an abandoned one is dropped, and the
+// clients that leave have left. Waiting for that second to pass is the one
+// wait for time here, and it can only be too long, never too short.
 
 #include "test_support.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -49,6 +58,46 @@ namespace {
 	int port = 0;
 
 	const size_t kBatchSize = 64;
+	// The service drops a queued request whose client has gone once it is
+	// this old (kAbandonAfter in service.cpp).
+	const long long kAbandonAfterMs = 1000;
+
+	// Holds the hash worker: a request it is about to compute waits in the
+	// hook while the gate is closed.
+	class WorkerGate {
+	public:
+		WorkerGate() : open_(true), entered_(0) {}
+		void hook() {
+			std::unique_lock<std::mutex> lock(mutex_);
+			++entered_;
+			cond_.notify_all();
+			cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return open_; });
+		}
+		int entered() {
+			std::lock_guard<std::mutex> lock(mutex_);
+			return entered_;
+		}
+		bool waitEntered(int count) {
+			std::unique_lock<std::mutex> lock(mutex_);
+			return cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return entered_ >= count; });
+		}
+		void close() {
+			std::lock_guard<std::mutex> lock(mutex_);
+			open_ = false;
+		}
+		void open() {
+			std::lock_guard<std::mutex> lock(mutex_);
+			open_ = true;
+			cond_.notify_all();
+		}
+	private:
+		std::mutex mutex_;
+		std::condition_variable cond_;
+		bool open_;
+		int entered_;
+	};
+
+	WorkerGate gate;
 
 	// A batch of kBatchSize different 8-byte inputs (binary format: each
 	// input is preceded by its length).
@@ -80,38 +129,58 @@ namespace {
 		return atoll(res.body.c_str() + p + name.size() + 4);
 	}
 
-	// Waits until all of `count` requests sent before are with the hash
-	// worker: one being computed, the others queued. The I/O threads read
-	// requests in parallel, so a request sent after them could otherwise
-	// get ahead of them in the queue and be computed at once.
-	void waitQueued(size_t count) {
-		auto start = std::chrono::steady_clock::now();
-		while (counter("queued_hashes") < (long long)count - 1 && millisSince(start) < 5000) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	// Waits until exactly count requests are queued behind the held worker.
+	// The I/O threads read requests in parallel, so a request sent later
+	// could otherwise get ahead of one sent before it.
+	std::chrono::steady_clock::time_point waitQueued(long long count, const std::string& what) {
+		long long queued = -1;
+		check(waitUntil([&] { queued = counter("queued_hashes"); return queued == count; }),
+			what + ": " + std::to_string(queued) + " requests queued, want " + std::to_string(count));
+		return std::chrono::steady_clock::now();
+	}
+
+	// Until every request queued before `queued` is older than the age at
+	// which the service drops an abandoned one.
+	void waitOlderThanAbandonAge(std::chrono::steady_clock::time_point queued) {
+		while (millisSince(queued) <= kAbandonAfterMs) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(kAbandonAfterMs + 1 - millisSince(queued)));
 		}
-		check(counter("queued_hashes") >= (long long)count - 1, "the batches sent first are queued");
 	}
 
-	// The time one batch takes on the single hash worker.
-	long long batchMillis() {
-		RawConn conn;
-		check(conn.open(port, 120), "connect for a batch");
-		auto start = std::chrono::steady_clock::now();
-		Response res = conn.request(batchRequest('t'));
-		long long ms = millisSince(start);
-		check(res.status == 200, "batch: status " + std::to_string(res.status));
-		return ms;
+	// Closes a client connection and waits until the server's end has seen
+	// it (its state is CLOSE_WAIT), so the service will find the client
+	// gone.
+	void leave(std::unique_ptr<RawConn>& conn, const std::string& what) {
+#ifdef __linux__
+		int serverEnd = serverEndOf(conn->fd());
+		check(serverEnd >= 0, what + ": the server's end of the connection was not found");
+		conn->close();
+		if (serverEnd >= 0) {
+			check(waitUntil([&] { return tcpState(serverEnd) == TCP_CLOSE_WAIT; }), what + ": the server did not see the close");
+		}
+#else
+		conn->close();
+#endif
 	}
 
-	// Queued work from clients that closed their connections is dropped,
-	// so a fresh request is answered about 1 s later instead of after all
-	// of it. The hashes of a batch dropped part way still count in
-	// "hashes": they were calculated.
-	void abandonedBatches(long long batchMs) {
+	// Queued work from clients that closed their connections is dropped, so
+	// a fresh request is computed right after it, not after all of it. A
+	// batch the worker has started is dropped part way, and the hashes it
+	// had done still count in "hashes": they were calculated.
+	void abandonedBatches() {
 		const int kAbandoned = 8;
 		long long before = counter("abandoned_requests");
 		long long hashesBefore = counter("hashes");
-		auto start = std::chrono::steady_clock::now();
+		gate.close();
+		int entered = gate.entered();
+
+		// The worker takes this batch and is held right before it computes
+		// it; the client is still there.
+		std::unique_ptr<RawConn> started(new RawConn());
+		check(started->open(port, 30), "connect for the batch dropped part way");
+		check(started->send(batchRequest('P')), "send the batch dropped part way");
+		check(gate.waitEntered(entered + 1), "the worker took the batch dropped part way");
+
 		std::vector<std::unique_ptr<RawConn>> abandoned;
 		for (int i = 0; i < kAbandoned; ++i) {
 			std::unique_ptr<RawConn> conn(new RawConn());
@@ -119,62 +188,58 @@ namespace {
 			check(conn->send(batchRequest((char)('A' + i))), "send abandoned batch " + std::to_string(i));
 			abandoned.push_back(std::move(conn));
 		}
-		// The clients give up some time after sending, as a client that
-		// times out does (closing together with the request would be a
-		// half-close, which is answered).
-		std::this_thread::sleep_for(std::chrono::milliseconds(200));
-		abandoned.clear();
+		auto queued = waitQueued(kAbandoned, "abandoned batches");
+		// The clients give up after the service has read their requests, as
+		// a client that times out does (closing together with the request
+		// would be a half-close, which is answered).
+		leave(started, "the client of the batch dropped part way");
+		for (int i = 0; i < kAbandoned; ++i) {
+			leave(abandoned[i], "abandoned client " + std::to_string(i));
+		}
+		waitOlderThanAbandonAge(queued);
+		gate.open();
+
 		RawConn fresh;
 		check(fresh.open(port, 120), "connect for a fresh hash");
 		Response res = fresh.request(hashRequest(kKeyA));
-		long long ms = millisSince(start);
 		check(res.status == 200 && res.body == kHashA, "fresh hash after abandoned batches: status " + std::to_string(res.status));
-		std::cout << "fresh hash behind " << kAbandoned << " abandoned batches of " << batchMs << " ms each: " << ms << " ms" << std::endl;
-		// Without dropping them: kAbandoned * batchMs. With: at most one
-		// batch, or 1 s and 16 more hashes, whichever is longer.
-		long long limit = std::max(batchMs, 1000LL) + batchMs / 4 + 1000;
-		check(ms < limit, "fresh hash took " + std::to_string(ms) + " ms, want under " + std::to_string(limit) + " ms");
-		check(ms < kAbandoned * batchMs / 2, "fresh hash took " + std::to_string(ms) + " ms, want well under " +
-			std::to_string(kAbandoned * batchMs) + " ms");
+		// The worker computes in order: by the time the fresh hash is
+		// answered, everything queued before it was computed or dropped.
 		long long dropped = counter("abandoned_requests") - before;
-		// The first batch may finish before it is 1 s old.
-		check(dropped >= kAbandoned - 1 && dropped <= kAbandoned,
-			"abandoned_requests grew by " + std::to_string(dropped) + ", want " + std::to_string(kAbandoned - 1) + " or " +
-			std::to_string(kAbandoned));
-		// Besides the fresh hash: every batch that finished before it was
-		// 1 s old, in full, and what was done of the batch that was being
-		// computed when it turned 1 s old. That one is dropped at one of
-		// its checks (after every kAbandonCheckInterval = 16 inputs), with
-		// 15, 31 or 47 hashes done: the first batch where a batch takes
-		// well over a second, the one after it on a faster machine. The
-		// batches behind it are dropped before they start, and so is the
-		// one after a batch that finished when it was just over 1 s old.
-		long long batchHashes = counter("hashes") - hashesBefore - 1;
-		long long inFull = kAbandoned - dropped;
-		long long partWay = batchHashes - inFull * (long long)kBatchSize;
-		std::cout << "hashes calculated for the abandoned batches: " << batchHashes << " (" << inFull
-			<< " batch(es) in full)" << std::endl;
-		bool counted = partWay == 15 || partWay == 31 || partWay == 47;
-		check(counted || (inFull > 0 && partWay == 0), "hashes grew by " + std::to_string(batchHashes) + " with " +
-			std::to_string(inFull) + " batch(es) computed in full: " + std::to_string(partWay) +
-			" for the batch dropped part way, want 15, 31 or 47" + (inFull > 0 ? ", or 0 if none was" : ""));
+		long long hashes = counter("hashes") - hashesBefore;
+		std::cout << "abandoned_requests grew by " << dropped << ", hashes by " << hashes << std::endl;
+		check(dropped == kAbandoned + 1, "abandoned_requests grew by " + std::to_string(dropped) + ", want " +
+			std::to_string(kAbandoned + 1) + ": the batch dropped part way and " + std::to_string(kAbandoned) +
+			" batches dropped before they were started");
+		// The batch the worker had started is dropped at its first check
+		// (after every kAbandonCheckInterval = 16 inputs) with 15 hashes
+		// done; the others are not computed at all. Without dropping them,
+		// all of their 9 * 64 hashes would be computed before the fresh one.
+		check(hashes == 15 + 1, "hashes grew by " + std::to_string(hashes) +
+			", want 16: 15 of the batch dropped part way and the fresh hash");
 	}
 
 	// Clients that wait (longer than 1 s) with their connections open are
 	// all answered, and so is a client that sent its request and closed its
 	// sending side in one go.
-	void connectedClientsAreAnswered(long long batchMs) {
-		// Enough batches ahead that the last requests wait over 1.5 s.
-		size_t ahead = (size_t)(1500 / std::max(batchMs, 1LL)) + 2;
+	void connectedClientsAreAnswered() {
+		const int kWaiting = 2;
 		long long before = counter("abandoned_requests");
+		gate.close();
+		int entered = gate.entered();
+		RawConn first;
+		check(first.open(port, 120), "connect for the hash the worker is held at");
+		check(first.send(hashRequest(kKeyA)), "send the hash the worker is held at");
+		check(gate.waitEntered(entered + 1), "the worker took the first hash");
+
 		std::vector<std::unique_ptr<RawConn>> waiting;
-		for (size_t i = 0; i < ahead; ++i) {
+		for (int i = 0; i < kWaiting; ++i) {
 			std::unique_ptr<RawConn> conn(new RawConn());
 			check(conn->open(port, 120), "connect for waiting batch " + std::to_string(i));
-			check(conn->send(batchRequest((char)('a' + i % 26))), "send waiting batch " + std::to_string(i));
+			check(conn->send(batchRequest((char)('a' + i))), "send waiting batch " + std::to_string(i));
 			waiting.push_back(std::move(conn));
 		}
-		waitQueued(ahead);
+		waitQueued(kWaiting, "waiting batches");
 		auto start = std::chrono::steady_clock::now();
 		RawConn halfClosed;
 		check(halfClosed.open(port, 120), "connect for the half-closed hash");
@@ -187,19 +252,25 @@ namespace {
 		check(halfClosed.send(request), "send the half-closed hash");
 #endif
 		check(::shutdown(halfClosed.fd(), SHUT_WR) == 0, "shut down the sending side");
+		waitQueued(kWaiting + 1, "the half-closed hash");
 		RawConn last;
 		check(last.open(port, 120), "connect for the last hash");
 		check(last.send(hashRequest(kKeyA)), "send the last hash");
+		auto queued = waitQueued(kWaiting + 2, "the last hash");
+		waitOlderThanAbandonAge(queued);
+		gate.open();
 
+		Response res = first.read();
+		check(res.status == 200 && res.body == kHashA, "the hash the worker was held at: status " + std::to_string(res.status));
 		for (size_t i = 0; i < waiting.size(); ++i) {
-			Response res = waiting[i]->read();
+			res = waiting[i]->read();
 			check(res.status == 200, "waiting batch " + std::to_string(i) + ": status " + std::to_string(res.status));
 		}
-		Response res = halfClosed.read();
+		res = halfClosed.read();
 		long long ms = millisSince(start);
 		check(res.status == 200 && res.body == kHashA, "half-closed hash: status " + std::to_string(res.status));
 		std::cout << "half-closed hash answered after " << ms << " ms" << std::endl;
-		check(ms > 1000, "the half-closed hash waited " + std::to_string(ms) + " ms, more than 1 s as intended");
+		check(ms > kAbandonAfterMs, "the half-closed hash waited " + std::to_string(ms) + " ms, more than 1 s as intended");
 		res = last.read();
 		check(res.status == 200 && res.body == kHashA, "last hash: status " + std::to_string(res.status));
 		check(counter("abandoned_requests") == before, "no request of a connected client was dropped");
@@ -211,17 +282,15 @@ namespace {
 	// so the first request, once it had waited 1 s, was taken for one whose
 	// client had gone away, and the connection was closed with neither
 	// answered.
-	void pipelinedThenHalfClosed(long long batchMs) {
-		size_t ahead = (size_t)(1500 / std::max(batchMs, 1LL)) + 2;
+	void pipelinedThenHalfClosed() {
 		long long before = counter("abandoned_requests");
-		std::vector<std::unique_ptr<RawConn>> waiting;
-		for (size_t i = 0; i < ahead; ++i) {
-			std::unique_ptr<RawConn> conn(new RawConn());
-			check(conn->open(port, 120), "connect for waiting batch " + std::to_string(i));
-			check(conn->send(batchRequest((char)('a' + i % 26))), "send waiting batch " + std::to_string(i));
-			waiting.push_back(std::move(conn));
-		}
-		waitQueued(ahead);
+		gate.close();
+		int entered = gate.entered();
+		RawConn first;
+		check(first.open(port, 120), "connect for the hash the worker is held at");
+		check(first.send(hashRequest(kKeyA)), "send the hash the worker is held at");
+		check(gate.waitEntered(entered + 1), "the worker took the first hash");
+
 		RawConn conn;
 		check(conn.open(port, 120), "connect for the pipelined, half-closed hashes");
 		std::string requests = hashRequest(kKeyA) + hashRequest(kKeyA);
@@ -232,17 +301,20 @@ namespace {
 		check(conn.send(requests), "send two pipelined hashes");
 #endif
 		check(::shutdown(conn.fd(), SHUT_WR) == 0, "shut down the sending side");
-		for (size_t i = 0; i < waiting.size(); ++i) {
-			Response res = waiting[i]->read();
-			check(res.status == 200, "waiting batch " + std::to_string(i) + ": status " + std::to_string(res.status));
-		}
-		Response first = conn.read();
-		Response second = conn.read();
-		check(first.status == 200 && first.body == kHashA, "first of two pipelined hashes before a half-close: status " +
-			std::to_string(first.status) + " (-1: closed unanswered)");
-		check(second.status == 200 && second.body == kHashA, "second of two pipelined hashes before a half-close: status " +
-			std::to_string(second.status));
-		check(conn.peerClosed(2000), "the connection is closed after the last answer");
+		// The second request is read once the first is answered.
+		auto queued = waitQueued(1, "the first of two pipelined hashes");
+		waitOlderThanAbandonAge(queued);
+		gate.open();
+
+		Response res = first.read();
+		check(res.status == 200 && res.body == kHashA, "the hash the worker was held at: status " + std::to_string(res.status));
+		Response one = conn.read();
+		Response two = conn.read();
+		check(one.status == 200 && one.body == kHashA, "first of two pipelined hashes before a half-close: status " +
+			std::to_string(one.status) + " (-1: closed unanswered)");
+		check(two.status == 200 && two.body == kHashA, "second of two pipelined hashes before a half-close: status " +
+			std::to_string(two.status));
+		check(conn.peerClosed(), "the connection is closed after the last answer");
 		check(counter("abandoned_requests") == before, "a request of a pipelining, half-closed client was dropped");
 	}
 
@@ -252,16 +324,17 @@ int main() {
 	startWatchdog(240, "abandoned_requests");
 	// One hash worker, so requests queue behind each other.
 	Server server(1, lightFlags(), 1);
+	server.service().setHashHook([] { gate.hook(); });
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;
 	}
 	port = server.port();
 	check(oneShot(port, seedRequest(kKeyA)).status == 204, "POST /seed A");
-	long long batchMs = batchMillis();
-	abandonedBatches(batchMs);
-	connectedClientsAreAnswered(batchMs);
-	pipelinedThenHalfClosed(batchMs);
+	abandonedBatches();
+	connectedClientsAreAnswered();
+	pipelinedThenHalfClosed();
+	gate.open();
 	server.stop();
 	if (failures() != 0) {
 		std::cerr << "FAIL: " << failures() << " check(s) failed" << std::endl;
