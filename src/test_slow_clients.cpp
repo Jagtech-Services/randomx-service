@@ -58,6 +58,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace testsupport;
@@ -365,16 +366,52 @@ namespace {
 			serverEnds.push_back(serverEnd);
 		}
 		// A positive send queue alone can just mean an ACK is in flight.
-		// Wait until the server also has no more room to write.
+		// Watch all the server ends together until each has no more room
+		// to write. A sequential wait can use up another reader's deadline.
 #ifdef __linux__
+		std::vector<long long> blockedAt(stalled.size(), -1);
+		std::vector<int> inputQueued(stalled.size(), -1);
+		std::vector<int> outputQueued(stalled.size(), -1);
+		std::vector<int> pollResult(stalled.size(), -1);
+		std::vector<int> pollEvents(stalled.size(), 0);
+		for (;;) {
+			bool pending = false;
+			for (size_t i = 0; i < stalled.size(); ++i) {
+				if (blockedAt[i] >= 0 || serverEnds[i] < 0 || millisSince(starts[i]) >= kDeadlineMs) {
+					continue;
+				}
+				inputQueued[i] = queued(stalled[i], SIOCINQ);
+				outputQueued[i] = queued(serverEnds[i], SIOCOUTQ);
+				pollfd writer = { serverEnds[i], POLLOUT, 0 };
+				pollResult[i] = poll(&writer, 1, 0);
+				pollEvents[i] = writer.revents;
+				if (inputQueued[i] > 0 && outputQueued[i] > 0 && pollResult[i] == 0) {
+					blockedAt[i] = millisSince(starts[i]);
+				}
+				else {
+					pending = true;
+				}
+			}
+			if (!pending) {
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		bool allBlocked = true;
 		for (size_t i = 0; i < stalled.size(); ++i) {
-			int fd = stalled[i];
-			int end = serverEnds[i];
-			check(end < 0 || waitUntil([&] {
-				pollfd writer = { end, POLLOUT, 0 };
-				return queued(fd, SIOCINQ) > 0 && queued(end, SIOCOUTQ) > 0 && poll(&writer, 1, 0) == 0;
-			}, kDeadlineMs),
-				"stalled reader " + std::to_string(i) + ": the server's answers did not pile up");
+			bool blocked = blockedAt[i] >= 0 && blockedAt[i] < kDeadlineMs;
+			check(blocked, "stalled reader " + std::to_string(i) + ": no blocked output before " +
+				std::to_string(kDeadlineMs) + " ms; observed at " + std::to_string(blockedAt[i]) +
+				" ms, elapsed " + std::to_string(millisSince(starts[i])) + " ms, input queue " +
+				std::to_string(inputQueued[i]) + ", output queue " + std::to_string(outputQueued[i]) +
+				", poll result " + std::to_string(pollResult[i]) + ", revents " + std::to_string(pollEvents[i]));
+			allBlocked = allBlocked && blocked;
+		}
+		if (!allBlocked) {
+			for (int fd : stalled) {
+				::close(fd);
+			}
+			return;
 		}
 #endif
 
