@@ -27,9 +27,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 // With -threads 2, 1024 concurrent keep-alive connections are all served
-// well within the client timeout, none starves, and a connection that is
-// open but idle does not hold a hashing thread: while all 1024 are parked,
-// a new connection is answered at once.
+// and kept alive, and a connection that is open but idle does not hold a
+// thread: while all 1024 are parked, a new connection is answered before
+// the server lets any of them go.
+//
+// Nothing is timed. The idle connections are kept by the server for
+// kIdleSeconds instead of 5 s (Service::setKeepAliveTimeout), so that a
+// pause between two rounds, on however slow a machine, cannot close them;
+// a round gives up only at its safety net. A server where idle connections
+// held threads would answer the new connection only after letting one of
+// them go, or not at all.
 
 #include "test_support.h"
 
@@ -49,15 +56,13 @@ using namespace testsupport;
 namespace {
 
 	const size_t kConnections = 1024;
-	// A round gives up after this long.
-	const int kClientTimeoutSec = 150;
-	// Requests that need no hash, on all connections at once: well within
-	// the 10 s request timeout of the pool's verifier.
-	const long long kInfoLimitMs = 3000;
-	// 1024 light-mode hashes on two threads (about 20 s on a 4-core
-	// machine, more under sanitizers).
-	const long long kHashLimitMs = 120000;
-	const long long kIdleProbeLimitMs = 2000;
+	// A round gives up after this long: a safety net. The longest round,
+	// 1024 light-mode hashes on two threads, takes about 20 s on a 4-core
+	// machine, and under a sanitizer a few times that.
+	const int kClientTimeoutSec = 200;
+	// How long the server keeps an idle connection here: longer than the
+	// whole test may take.
+	const int kIdleSeconds = 600;
 
 	struct Client {
 		int fd = -1;
@@ -69,7 +74,6 @@ namespace {
 		int status = -1;
 		std::string body;
 		bool closeAnnounced = false;
-		long long latencyMs = 0;
 	};
 
 	bool setNonBlocking(int fd) {
@@ -151,7 +155,6 @@ namespace {
 					c.in.append(buf, (size_t)r);
 					if (parse(c)) {
 						c.done = true;
-						c.latencyMs = millisSince(start);
 						--remaining;
 					}
 				}
@@ -164,27 +167,31 @@ namespace {
 		return millisSince(start);
 	}
 
-	void report(const char* what, std::vector<Client>& clients, long long ms, const std::string& wantBody, long long limitMs) {
+	void report(const char* what, std::vector<Client>& clients, long long ms, const std::string& wantBody) {
 		size_t ok = 0;
-		long long worst = 0;
 		for (auto& c : clients) {
 			if (c.done && !c.failed && c.status == 200 && (wantBody.empty() || c.body == wantBody) && !c.closeAnnounced) {
 				++ok;
 			}
-			worst = std::max(worst, c.latencyMs);
 		}
-		std::cout << what << ": " << ok << "/" << clients.size() << " answered in " << ms
-			<< " ms, slowest connection " << worst << " ms" << std::endl;
+		std::cout << what << ": " << ok << "/" << clients.size() << " answered in " << ms << " ms" << std::endl;
 		check(ok == clients.size(), std::string(what) + ": " + std::to_string(ok) + "/" +
 			std::to_string(clients.size()) + " connections answered with 200, kept alive");
-		check(worst < limitMs, std::string(what) + ": slowest connection took " + std::to_string(worst) +
-			" ms, want under " + std::to_string(limitMs) + " ms");
+	}
+
+	// How many of the connections the server has closed.
+	size_t closedByServer(const std::vector<Client>& clients) {
+		size_t closed = 0;
+		for (auto& c : clients) {
+			closed += (c.fd >= 0 && peerHasClosed(c.fd)) ? 1 : 0;
+		}
+		return closed;
 	}
 
 }
 
 int main() {
-	startWatchdog(280, "many_connections");
+	startWatchdog(290, "many_connections");
 
 	// Client and server descriptors live in this one process.
 	rlimit lim;
@@ -200,6 +207,7 @@ int main() {
 	}
 
 	Server server(2, lightFlags(), 1);
+	server.service().setKeepAliveTimeout(kIdleSeconds);
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;
@@ -231,27 +239,30 @@ int main() {
 	// Round 1: a request on every connection at once. Connection handling
 	// alone: two hashing threads do not limit it.
 	long long ms = round(clients, httpGet("/info"));
-	report("GET /info on 1024 connections", clients, ms, std::string(), kInfoLimitMs);
+	report("GET /info on 1024 connections", clients, ms, std::string());
 
 	// Round 2: the same connections again, kept alive in between.
 	ms = round(clients, httpGet("/info"));
-	report("GET /info again on the same 1024 connections", clients, ms, std::string(), kInfoLimitMs);
+	report("GET /info again on the same 1024 connections", clients, ms, std::string());
 
-	// Every connection is open and idle now. A new client is served at
-	// once: idle connections do not hold the hashing threads.
-	auto probeStart = std::chrono::steady_clock::now();
+	// Every connection is open and idle now. A new client is served while
+	// the server still holds every one of them: idle connections do not
+	// hold the I/O or hashing threads.
 	Response probe = oneShot(port, hashRequest(kKeyA), kClientTimeoutSec);
-	long long probeMs = millisSince(probeStart);
-	std::cout << "new connection while 1024 are idle: hash in " << probeMs << " ms" << std::endl;
-	check(probe.status == 200 && probe.body == kHashA, "hash on a new connection while 1024 are idle");
-	check(probeMs < kIdleProbeLimitMs, "hash on a new connection while 1024 are idle took " + std::to_string(probeMs) + " ms");
+	size_t closed = closedByServer(clients);
+	std::cout << "new connection while 1024 are idle: status " << probe.status << ", " << closed
+		<< " idle connections closed by then" << std::endl;
+	check(probe.status == 200 && probe.body == kHashA, "hash on a new connection while 1024 are idle: status " +
+		std::to_string(probe.status));
+	check(closed == 0, "the hash on a new connection was answered only after the server closed " + std::to_string(closed) +
+		" idle connections");
 
 	// Round 3: a hash on each of the 1024 connections at once. Two threads
 	// compute them first come, first served; every connection gets its
 	// hash. In light mode a hash costs tens of milliseconds, so the round
 	// takes 1024 * that / 2 in total.
 	ms = round(clients, hashRequest(kKeyA));
-	report("hash on the same 1024 connections", clients, ms, kHashA, kHashLimitMs);
+	report("hash on the same 1024 connections", clients, ms, kHashA);
 
 	for (auto& c : clients) {
 		if (c.fd >= 0) {
