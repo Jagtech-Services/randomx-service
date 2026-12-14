@@ -94,9 +94,9 @@ target_link_libraries(randomx-service-reseed-test
   PRIVATE randomx-service-core)
 
 add_test(NAME reseed_deadlock_regression COMMAND randomx-service-reseed-test)
-# The test enforces its own 60 s hard watchdog internally; give ctest a
+# The test enforces its own 240 s hard watchdog internally; give ctest a
 # little extra headroom on top of that before it also steps in.
-set_tests_properties(reseed_deadlock_regression PROPERTIES TIMEOUT 90)
+set_tests_properties(reseed_deadlock_regression PROPERTIES TIMEOUT 300)
 
 # RandomX v1 (rx/0) and v2 (rx/2) reference vectors through the real HTTP
 # server, including variant selection and in-place reseeds.

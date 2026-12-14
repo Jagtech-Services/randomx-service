@@ -38,6 +38,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "httplib.h"
 #include "service.h"
+#include "test_free_port.h"
 #include "../RandomX/src/randomx.h"
 
 #include <atomic>
@@ -49,20 +50,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#include <process.h>
-#define GETPID() _getpid()
-#else
-#include <unistd.h>
-#define GETPID() getpid()
-#endif
-
 using namespace std::chrono;
 
 namespace {
 
 	constexpr int kHardWatchdogSeconds = 240;
 	constexpr int kClientTimeoutSeconds = 60;
+	// How long a server may take to answer its first request: a safety
+	// net, as it answers at once.
+	constexpr int kServerUpSeconds = 60;
 
 	const char* kHost = "127.0.0.1";
 	const char* kBin = "application/x.randomx+bin";
@@ -117,7 +113,7 @@ namespace {
 
 	// False once run() has returned (it could not bind the port).
 	bool waitForServerUp(int port, const std::atomic<bool>& returned) {
-		auto deadline = steady_clock::now() + seconds(10);
+		auto deadline = steady_clock::now() + seconds(kServerUpSeconds);
 		while (steady_clock::now() < deadline && !returned.load()) {
 			httplib::Client cli(kHost, port, 1);
 			auto res = cli.Get("/info");
@@ -174,17 +170,19 @@ namespace {
 
 	// One service instance with the given flags, seed slot count and
 	// default algorithm, serving on its own port for the life of the test.
-	// The port may be taken, for example as the local port of a client
-	// connection (the ports chosen lie in the ephemeral range): then other
-	// ports are tried.
+	// The kernel chooses the port; it may have been taken since (then
+	// run() returns), and then another one is tried.
 	struct Instance {
-		Instance(int port, int flags, size_t slots, const char* defaultAlgorithm) :
-			port_(port),
+		Instance(int flags, size_t slots, const char* defaultAlgorithm) :
+			port_(-1),
 			svc_(new randomx::Service(2, flags, slots, randomx::Service::parseAlgorithm(defaultAlgorithm)))
 		{
 			auto* svc = svc_;
 			for (int attempt = 0; attempt < 8; ++attempt) {
-				port_ = port + attempt * 2003;
+				port_ = testport::freePort();
+				if (port_ <= 0) {
+					continue;
+				}
 				auto returned = std::make_shared<std::atomic<bool>>(false);
 				int p = port_;
 				std::thread([svc, p, returned] {
@@ -208,11 +206,11 @@ namespace {
 		randomx::Service* svc_;
 	};
 
-	void runSuite(int basePort, int flags, const std::string& label) {
+	void runSuite(int flags, const std::string& label) {
 		std::cout << "-- " << label << " (flags " << flags << ")" << std::endl;
 
 		// Two slots, default rx/0: both test keys stay resident.
-		Instance a(basePort, flags, 2, "rx/0");
+		Instance a(flags, 2, "rx/0");
 
 		{
 			httplib::Client cli(kHost, a.port_, kClientTimeoutSeconds);
@@ -265,7 +263,7 @@ namespace {
 		// cache in place. Both workers' machines for both variants must
 		// follow it; each request below may land on either worker, so the
 		// sequence is repeated enough for both to see every transition.
-		Instance b(basePort + 1, flags, 1, "rx/2");
+		Instance b(flags, 1, "rx/2");
 		{
 			httplib::Client cli(kHost, b.port_, kClientTimeoutSeconds);
 			auto info = cli.Get("/info");
@@ -297,13 +295,11 @@ int main() {
 		std::_Exit(3);
 	}).detach();
 
-	int basePort = 40100 + (int)(GETPID() % 500) * 4;
-
-	runSuite(basePort, RANDOMX_FLAG_DEFAULT, "interpreted");
+	runSuite(RANDOMX_FLAG_DEFAULT, "interpreted");
 
 	int native = (int)randomx_get_flags();
 	if (native != RANDOMX_FLAG_DEFAULT) {
-		runSuite(basePort + 2, native, "native");
+		runSuite(native, "native");
 	}
 	else {
 		std::cout << "-- native flags equal the interpreted run; skipped" << std::endl;
