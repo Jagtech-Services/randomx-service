@@ -13,7 +13,7 @@ This is a fork of [tevador/randomx-service](https://github.com/tevador/randomx-s
 
 ### Connections and threads
 
-* One thread waits for network events (epoll on Linux, poll elsewhere) and accepts connections. An idle keep-alive connection costs no thread: it waits there until its next request arrives, for up to 5 seconds, and is closed after 5000 requests. So does a connection whose request is still arriving, or whose response the client is not reading yet: a request must arrive in full within 5 seconds of its first byte, and a response must be taken within 5 seconds, or the connection is closed.
+* One thread waits for network events (epoll on Linux, poll elsewhere) and accepts connections. Idle connections and connections waiting for input or output use no worker thread. The service closes an idle keep-alive connection after 5 seconds or after 5000 requests. A request has 5 seconds to arrive from its first byte. The service gives the socket 5 seconds to accept each response. See [deadlines](doc/API.md#deadlines) for resets and final responses.
 * Four I/O threads read requests from what has arrived and write responses as far as the socket takes them; they never wait for a client, and take at most 64 KiB from one connection before they serve the next one waiting. `GET /info`, every error answer and `POST /seed` for a seed that is already held are answered right there.
 * `-threads` hash workers, each with its own RandomX virtual machines, compute `/hash` and `/batch` requests first come, first served. A worker is busy only while it computes; it never waits for a client. A request that has waited at least a second and whose client has closed its connection (it timed out) is skipped instead of computed, or for a `/batch` stopped part way; `abandoned_requests` in `GET /info` counts these.
 * One builder thread builds seed slots, one at a time; in full-memory mode it spreads each dataset over `-threads` threads. On Linux these run at a lower priority than hashing (see Build priority below).
@@ -112,7 +112,9 @@ cd build
 ctest --output-on-failure
 ```
 
-The tests start the real HTTP server in-process in cache-only (light) mode, so they need no dataset memory. They do not depend on how fast the machine is: they wait for what they can observe (a counter in `GET /info`, the state and queues of the server's sockets, which are in the test's own process, or a build or hash held by a test hook of `randomx::Service`; the hooks are not reachable over HTTP), and a wait gives up only after a safety net of a minute or more. Something that must happen at once must happen while a build or hash is still held, or before one of the service's 5-second deadlines, timed from before the request was sent. Each server listens on a port the kernel chose. The tests are:
+The tests run the HTTP server in-process and hash in light mode. They wait for observable changes such as a counter in `GET /info`, the state of a socket or a test hook holding a build or hash. These hooks are unavailable over HTTP. Tests check that other requests complete while the hook is held or before the relevant server deadline. Individual waits and the test suite have timeouts so a stalled test fails. Each server listens on a port the kernel chose.
+
+The tests cover these cases.
 
 * `algorithm_reference_vectors`: the RandomX v1 and v2 reference vectors for every way of selecting a variant;
 * `reseed_deadlock_regression`: concurrent `/seed` requests for different new seeds;
@@ -126,7 +128,7 @@ The tests start the real HTTP server in-process in cache-only (light) mode, so t
 * `request_smuggling`: a `GET`, `HEAD`, `OPTIONS` or `DELETE` with a body is a `400` and closes the connection, so a request hidden in that body is never served;
 * `fd_exhaustion`: running out of file descriptors;
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
-* `slow_clients`: clients that send their requests slowly, never finish them, or do not read their responses do not delay anyone else, and the connection of one that does not read is reset after 5 seconds;
+* `slow_clients` checks that unfinished requests and stalled readers leave other clients responsive, stalled writes end in a reset at the deadline, and idle connections close normally.
 * `build_nice`: a build runs at the nice value set with `-build-nice` (10 above the rest of the service by default, unchanged with 0), and no other thread's priority changes;
 * `empty_seed`: the empty seed, also as the first seed, is hashed like any other (in light mode with the JIT compiler it used to get wrong hashes);
 * `access_log`: the access log holds one well-formed line for each request, whatever its path and `Referer` hold;

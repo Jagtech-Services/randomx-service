@@ -158,9 +158,10 @@ namespace randomx {
 		// from makeWaiter to the seed's build (starting one if none is
 		// queued or running for that seed) and returns Pending.
 		SeedResult seed(const std::string& seed, const WaitFactory& makeWaiter);
-		// Removes a callback that seed() attached, if it has not been called
-		// yet: its client has gone. The build is not affected. May be called
-		// from any thread, also after the build is done.
+		// Remove a departed client's callback while it is still attached
+		// to a build. Once completion has detached the callbacks they may
+		// still run. Cancellation leaves the build running and is safe
+		// from any thread, even after the build finishes.
 		void cancelWaiter(uint64_t waiter);
 		// Callbacks attached to builds that are queued or running.
 		size_t waiting();
