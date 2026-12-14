@@ -47,7 +47,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // no second build.
 //
 // "At once" means answered while the build is still held: nothing is timed
-// except go-xmr-lib's own 10 s bound for a request, and the test waits for
+// except the client's timeouts for hashes and seed pushes. The test waits for
 // what it can observe (the requests attached to a build, the connections
 // the server holds), so nothing depends on how fast the machine is.
 
@@ -72,6 +72,7 @@ namespace {
 	const char* const kKeyC = "test key 002";
 	// go-xmr-lib's bound for /hash (DefaultRXVerifierTimeout).
 	const int kClientTimeoutSec = 10;
+	const int kSeedTimeoutSec = 120;
 	const int kClients = 200;
 
 	// Holds each build until the test releases it, as in test_slot_builds.
@@ -143,6 +144,7 @@ namespace {
 		check(first.status == refusal, what + ": first hash: status " + std::to_string(first.status) + ", want " +
 			std::to_string(refusal));
 		check(gate.holding(seedHex), what + ": the first hash was answered only after the build was let go");
+		check(conn.setReceiveTimeout(kSeedTimeoutSec), what + ": set seed timeout");
 		check(conn.send(seedRequest(key)), what + ": send POST /seed");
 		RawConn* c = &conn;
 		auto seeded = std::async(std::launch::async, [c] { return c->read(); });
@@ -154,6 +156,7 @@ namespace {
 		gate.release(seedHex);
 		Response seedRes = seeded.get();
 		check(seedRes.status == 204, what + ": POST /seed: status " + std::to_string(seedRes.status));
+		check(conn.setReceiveTimeout(kClientTimeoutSec), what + ": restore hash timeout");
 		Response retry = conn.request(hashRequest(key));
 		check(retry.status == 200 && retry.body == want, what + ": retried hash: status " + std::to_string(retry.status) +
 			", body " + retry.body);
@@ -219,7 +222,7 @@ int main() {
 	// Before any seed: the first build is held. A hash is a 403 at once,
 	// not a wait for that build (a restarted service whose first POST /seed
 	// came from another client).
-	auto seedA = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyA), 120); });
+	auto seedA = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyA), kSeedTimeoutSec); });
 	check(gate.waitBuilding(a), "build of A started");
 	{
 		Response res = promptRequest(port, gate, a, hashRequest(kKeyA), "hash before the first seed, while it builds");
@@ -232,7 +235,7 @@ int main() {
 	check(gate.builds(a) == 1, "A was built " + std::to_string(gate.builds(a)) + " times, want once");
 
 	// C is built into the second slot and held there.
-	auto seedC = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyC), 120); });
+	auto seedC = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyC), kSeedTimeoutSec); });
 	check(gate.waitBuilding(c), "build of C started");
 
 	// 1. A client with go-xmr-lib's 10 s bound gets its 422 at once.

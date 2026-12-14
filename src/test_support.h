@@ -291,10 +291,13 @@ namespace testsupport {
 			addr.sin_family = AF_INET;
 			addr.sin_port = htons((uint16_t)port);
 			addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			if (!setReceiveTimeout(timeoutSec)) {
+				close();
+				return false;
+			}
 			timeval tv;
 			tv.tv_sec = timeoutSec;
 			tv.tv_usec = 0;
-			setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 			setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 			int one = 1;
 			setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -315,6 +318,11 @@ namespace testsupport {
 
 		bool isOpen() const { return fd_ >= 0; }
 		int fd() const { return fd_; }
+
+		bool setReceiveTimeout(int seconds) {
+			timeval tv = { seconds, 0 };
+			return setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
+		}
 
 		bool send(const std::string& data) {
 			size_t off = 0;
