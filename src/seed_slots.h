@@ -156,6 +156,8 @@ namespace randomx {
 		// from makeWaiter to the seed's build (starting one if none is
 		// queued or running for that seed) and returns Pending.
 		SeedResult seed(const std::string& seed, const WaitFactory& makeWaiter);
+		// Callbacks attached to builds that are queued or running.
+		size_t waiting();
 
 		Snapshot snapshot();
 

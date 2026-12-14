@@ -31,7 +31,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cstdint>
 #include <atomic>
 #include <climits>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include "../RandomX/src/randomx.h"
 #include "httplib.h"
@@ -89,7 +91,8 @@ namespace randomx {
 			threads_(threads),
 			hashes_(0),
 			abandoned_(0),
-			defaultAlgorithm_(defaultAlgorithm)
+			defaultAlgorithm_(defaultAlgorithm),
+			hashHookSet_(false)
 		{
 		}
 
@@ -112,6 +115,10 @@ namespace randomx {
 		std::atomic<uint64_t> abandoned_;
 		// Variant used when a request carries no RandomX-Algorithm header.
 		int defaultAlgorithm_;
+		// Service::setHashHook.
+		std::mutex hashHookMutex_;
+		std::function<void()> hashHook_;
+		std::atomic<bool> hashHookSet_;
 		// Created by the Service constructor (its workers need the
 		// Service to create their virtual machines).
 		std::unique_ptr<ThreadPool> pool_;

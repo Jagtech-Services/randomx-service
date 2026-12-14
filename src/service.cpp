@@ -171,6 +171,20 @@ namespace randomx {
 		data_->slots_.setBuildNice(nice);
 	}
 
+	void Service::setHashHook(std::function<void()> hook) {
+		std::lock_guard<std::mutex> lock(data_->hashHookMutex_);
+		data_->hashHook_ = hook;
+		data_->hashHookSet_ = static_cast<bool>(hook);
+	}
+
+	void Service::setKeepAliveTimeout(int seconds) {
+		data_->server_.set_keep_alive_timeout(seconds);
+	}
+
+	size_t Service::waitingSeedRequests() const {
+		return data_->slots_.waiting();
+	}
+
 	int Service::getDefaultBuildNice() {
 		return SeedSlots::defaultBuildNice();
 	}
@@ -476,6 +490,16 @@ namespace randomx {
 			data_->abandoned_.fetch_add(1);
 			job.done = nullptr;
 			return;
+		}
+		if (data_->hashHookSet_.load()) {
+			std::function<void()> hook;
+			{
+				std::lock_guard<std::mutex> lock(data_->hashHookMutex_);
+				hook = data_->hashHook_;
+			}
+			if (hook) {
+				hook();
+			}
 		}
 		SeedSlots::Pin pin;
 		if (!data_->slots_.acquire(job.hasSeed ? &job.seedHex : nullptr, pin)) {

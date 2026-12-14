@@ -37,8 +37,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "../RandomX/src/randomx.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -81,6 +83,91 @@ namespace testsupport {
 	inline long long millisSince(std::chrono::steady_clock::time_point start) {
 		return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
 			std::chrono::steady_clock::now() - start).count();
+	}
+
+	// The tests wait for what they can observe (a counter, a connection's
+	// state, a test hook), never for a fixed time. Each wait still gives up
+	// after this long, so that a defect fails the test instead of hanging
+	// it; it is far above the time any of these waits takes (milliseconds,
+	// seconds under a sanitizer on a busy machine).
+	const long long kSafetyNetMs = 60000;
+
+	// Waits until done() is true, looking every 5 ms, for at most limitMs.
+	// Returns done().
+	template <typename Done>
+	bool waitUntil(Done done, long long limitMs = kSafetyNetMs) {
+		auto start = std::chrono::steady_clock::now();
+		while (!done()) {
+			if (millisSince(start) >= limitMs) {
+				return done();
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		return true;
+	}
+
+	// The open descriptors of this process.
+	inline std::vector<int> openFds() {
+		std::vector<int> fds;
+		DIR* dir = opendir("/proc/self/fd");
+		if (dir == nullptr) {
+			return fds;
+		}
+		int own = dirfd(dir);
+		while (dirent* entry = readdir(dir)) {
+			char* end = nullptr;
+			long fd = strtol(entry->d_name, &end, 10);
+			if (end != entry->d_name && *end == '\0' && fd != own) {
+				fds.push_back((int)fd);
+			}
+		}
+		closedir(dir);
+		return fds;
+	}
+
+	// Connections the server in this process holds on port: its ends of
+	// TCP connections, whose local port is port (the listening socket has
+	// no peer). Unlike a count of all descriptors, this does not depend on
+	// when the clients' own ends were closed.
+	inline int serverConnections(int port) {
+		int count = 0;
+		for (int fd : openFds()) {
+			sockaddr_in local;
+			socklen_t len = sizeof(local);
+			sockaddr_in peer;
+			socklen_t peerLen = sizeof(peer);
+			if (getsockname(fd, (sockaddr*)&local, &len) == 0 && local.sin_family == AF_INET &&
+				ntohs(local.sin_port) == port && getpeername(fd, (sockaddr*)&peer, &peerLen) == 0) {
+				++count;
+			}
+		}
+		return count;
+	}
+
+	// Waits until the server holds exactly want connections on port.
+	inline bool waitServerConnections(int port, int want, int& last, long long limitMs = kSafetyNetMs) {
+		return waitUntil([&] { last = serverConnections(port); return last == want; }, limitMs);
+	}
+
+	// Whether the peer of a connected socket has closed or reset the
+	// connection (what has arrived before is not read). On Linux from the
+	// socket's TCP state, which is exact also while unread data is queued;
+	// elsewhere from poll.
+	inline bool peerHasClosed(int fd) {
+#ifdef __linux__
+		tcp_info info;
+		socklen_t len = sizeof(info);
+		if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0) {
+			return true;
+		}
+		return info.tcpi_state != TCP_ESTABLISHED;
+#else
+		pollfd p;
+		p.fd = fd;
+		p.events = POLLIN;
+		p.revents = 0;
+		return poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)) != 0;
+#endif
 	}
 
 	inline std::string toHex(const std::string& s) {
@@ -260,7 +347,7 @@ namespace testsupport {
 		// True once the server has closed the connection (end of stream
 		// without data within timeoutMs). A server that closes with bytes of
 		// ours still unread resets the connection instead, which counts too.
-		bool peerClosed(int timeoutMs) {
+		bool peerClosed(int timeoutMs = (int)kSafetyNetMs) {
 			timeval tv;
 			tv.tv_sec = timeoutMs / 1000;
 			tv.tv_usec = (timeoutMs % 1000) * 1000;
@@ -284,6 +371,14 @@ namespace testsupport {
 		int fd_;
 		std::string buf_;
 	};
+
+	// Whether the server closed the connection right after the response
+	// res: it said so (Connection: close), and nothing but the end of the
+	// stream (or a reset) follows. A server that kept the connection open
+	// would not announce a close.
+	inline bool closedAfter(RawConn& conn, const Response& res) {
+		return res.headers.find("Connection: close\r\n") != std::string::npos && conn.peerClosed();
+	}
 
 	// One request on a fresh connection.
 	inline Response oneShot(int port, const std::string& data, int timeoutSec = 120) {

@@ -460,6 +460,10 @@ public:
   void set_error_logger(std::function<void(const std::string &)> logger);
 
   void set_keep_alive_max_count(size_t count);
+  // How long an idle keep-alive connection waits for its next request
+  // before it is closed (default CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND). Set
+  // it before listen().
+  void set_keep_alive_timeout(time_t sec);
   void set_payload_max_length(size_t length);
   // Number of threads that read requests, run handlers and write responses
   // (default CPPHTTPLIB_IO_THREAD_COUNT). Takes effect at the next listen().
@@ -512,6 +516,7 @@ private:
                                    const std::string &content_type);
 
   size_t keep_alive_max_count_;
+  time_t keep_alive_timeout_sec_;
   size_t payload_max_length_;
   size_t io_thread_count_;
 
@@ -3299,6 +3304,7 @@ inline std::function<void()> Response::defer() {
 
 inline Server::Server()
     : keep_alive_max_count_(CPPHTTPLIB_KEEPALIVE_MAX_COUNT),
+      keep_alive_timeout_sec_(CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND),
       payload_max_length_(CPPHTTPLIB_PAYLOAD_MAX_LENGTH),
       io_thread_count_(CPPHTTPLIB_IO_THREAD_COUNT), is_running_(false),
       stop_requested_(false), svr_sock_(INVALID_SOCKET),
@@ -3351,6 +3357,10 @@ Server::set_error_logger(std::function<void(const std::string &)> logger) {
 
 inline void Server::set_keep_alive_max_count(size_t count) {
   keep_alive_max_count_ = count;
+}
+
+inline void Server::set_keep_alive_timeout(time_t sec) {
+  keep_alive_timeout_sec_ = sec;
 }
 
 inline void Server::set_payload_max_length(size_t length) {
@@ -3840,7 +3850,7 @@ inline void Server::park_for_request(detail::ServerConnection *conn) {
       conn->request_started
           ? conn->request_deadline
           : std::chrono::steady_clock::now() +
-                std::chrono::seconds(CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND) +
+                std::chrono::seconds(keep_alive_timeout_sec_) +
                 std::chrono::microseconds(CPPHTTPLIB_KEEPALIVE_TIMEOUT_USECOND);
   park(conn, false, deadline);
 }

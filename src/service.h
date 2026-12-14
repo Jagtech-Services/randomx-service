@@ -104,6 +104,20 @@ namespace randomx {
 		// in hex. Blocking in it holds the build.
 		void setBuildHook(std::function<void(size_t slot, const std::string& seedHex)> hook);
 
+		// Test hook: runs on a hash worker right before it computes a /hash
+		// or /batch request it has not dropped (see the check for a client
+		// that has gone away in computeHashJob). Blocking in it holds the
+		// worker, and the requests queued behind it.
+		void setHashHook(std::function<void()> hook);
+
+		// How long an idle keep-alive connection is kept for its next
+		// request (default 5 s). For tests; set it before run().
+		void setKeepAliveTimeout(int seconds);
+
+		// POST /seed requests waiting for a build that is queued or
+		// running. For tests and diagnostics.
+		size_t waitingSeedRequests() const;
+
 		// Builds run this much lower in priority than hashing: on Linux the
 		// builder thread and the threads that initialize a dataset get a
 		// nice value this much higher (at most 19). 0 leaves their priority

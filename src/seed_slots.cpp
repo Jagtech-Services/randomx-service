@@ -457,6 +457,15 @@ namespace randomx {
 		return SeedResult::Pending;
 	}
 
+	size_t SeedSlots::waiting() {
+		std::lock_guard<std::mutex> lock(mutex_);
+		size_t count = building_ ? building_->waiters.size() : 0;
+		for (const auto& queued : queue_) {
+			count += queued->waiters.size();
+		}
+		return count;
+	}
+
 	size_t SeedSlots::chooseVictim() const {
 		// An empty slot first, so the first N seeds never evict each other;
 		// otherwise the least recently used one. No slot is Building here:
