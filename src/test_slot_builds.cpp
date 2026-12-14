@@ -41,7 +41,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //    its seed stay a 422.
 //
 // Builds are held by the service's build hook, so every "while building"
-// check runs while the build is really in progress.
+// check runs while the build is really in progress, and "at once" means
+// answered while the build is still held: nothing is timed, and nothing
+// depends on how fast the machine is.
 
 #include "test_support.h"
 
@@ -63,7 +65,6 @@ namespace {
 	const char* const kKeyD = "test key 003";
 	const char* const kKeyE = "test key 004";
 	const char* const kKeyF = "test key 005";
-	const long long kPromptMs = 2000;
 
 	// Lets the test hold a build until it is released, and fail one.
 	class BuildGate {
@@ -73,7 +74,7 @@ namespace {
 			++builds_[seedHex];
 			building_ = seedHex;
 			cond_.notify_all();
-			cond_.wait_for(lock, std::chrono::seconds(60), [&] { return released_ == seedHex; });
+			cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return released_ == seedHex; });
 			building_.clear();
 			if (seedHex == failing_) {
 				throw std::runtime_error("build failed on purpose");
@@ -85,7 +86,12 @@ namespace {
 		}
 		bool waitBuilding(const std::string& seedHex) {
 			std::unique_lock<std::mutex> lock(mutex_);
-			return cond_.wait_for(lock, std::chrono::seconds(60), [&] { return building_ == seedHex; });
+			return cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return building_ == seedHex; });
+		}
+		// Whether the build of seedHex is being held right now.
+		bool holding(const std::string& seedHex) {
+			std::lock_guard<std::mutex> lock(mutex_);
+			return building_ == seedHex;
 		}
 		void release(const std::string& seedHex) {
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -105,12 +111,18 @@ namespace {
 		std::map<std::string, int> builds_;
 	};
 
-	// A request that must be answered quickly.
+	BuildGate gate;
+	// The seed whose build is held while the requests below are made, if
+	// any: each of them must be answered while it still is.
+	std::string held;
+
+	// A request that must be answered at once: while the build in progress
+	// is still held. The client waits 30 s, less than the hold's safety net.
 	Response prompt(int port, const std::string& request, const std::string& what) {
-		auto start = std::chrono::steady_clock::now();
 		Response res = oneShot(port, request, 30);
-		long long ms = millisSince(start);
-		check(ms < kPromptMs, what + " took " + std::to_string(ms) + " ms, want under " + std::to_string(kPromptMs) + " ms");
+		if (!held.empty()) {
+			check(gate.holding(held), what + " was answered only after the build was let go");
+		}
 		return res;
 	}
 
@@ -137,8 +149,7 @@ namespace {
 int main() {
 	startWatchdog(280, "slot_builds");
 	Server server(2, lightFlags(), 3);
-	BuildGate gate;
-	server.service().setBuildHook([&gate](size_t slot, const std::string& seedHex) { gate.hook(slot, seedHex); });
+	server.service().setBuildHook([](size_t slot, const std::string& seedHex) { gate.hook(slot, seedHex); });
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;
@@ -162,6 +173,7 @@ int main() {
 	// Build C in the third (empty) slot and hold it.
 	auto seedC1 = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyC), 120); });
 	check(gate.waitBuilding(c), "build of C started");
+	held = c;
 
 	// A hash for the seed being built is answered at once; it does not
 	// wait for the build.
@@ -199,11 +211,15 @@ int main() {
 	// A second POST /seed C joins the build in progress (go-xmr-lib sends it
 	// after the 422 above, then retries the hash).
 	auto seedC2 = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyC), 120); });
-	check(seedC2.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout,
+	size_t waiting = 0;
+	check(waitUntil([&] { waiting = server.service().waitingSeedRequests(); return waiting == 2; }),
+		std::to_string(waiting) + " POST /seed requests wait for the build of C, want 2");
+	check(seedC2.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout,
 		"a second POST /seed C waits for the build in progress");
 	check(seedC1.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout,
 		"the first POST /seed C waits for its build");
 
+	held.clear();
 	gate.release(c);
 	Response c1 = seedC1.get();
 	Response c2 = seedC2.get();
@@ -221,6 +237,7 @@ int main() {
 	expectHash(port, kKeyC, wantC.c_str(), "hash with C before D");
 	auto seedD = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyD), 120); });
 	check(gate.waitBuilding(d), "build of D started");
+	held = d;
 	expectUnknown(port, kKeyB, "hash with B while D builds in its slot");
 	{
 		std::string body = info(port);
@@ -230,6 +247,7 @@ int main() {
 	expectUnknown(port, kKeyD, "hash with D while D builds");
 	expectHash(port, kKeyA, kHashA, "hash with A while D builds");
 	expectHash(port, kKeyC, wantC.c_str(), "hash with C while D builds");
+	held.clear();
 	gate.release(d);
 	check(seedD.get().status == 204, "POST /seed D");
 	expectHash(port, kKeyD, wantD.c_str(), "hash with D after its build");
@@ -255,12 +273,14 @@ int main() {
 	auto seedE = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyE), 120); });
 	const std::string e = toHex(kKeyE);
 	check(gate.waitBuilding(e), "build of E started");
+	held = e;
 	{
 		Response res = prompt(port, httpPost("/hash", kInput, kBin), "hash without a seed header while E replaces D");
 		check(res.status == 422, "hash without a seed header while E replaces D: status " + std::to_string(res.status) +
 			", want 422");
 	}
 	expectUnknown(port, kKeyD, "hash with D while E replaces it");
+	held.clear();
 	gate.release(e);
 	check(seedE.get().status == 204, "POST /seed E");
 	{
@@ -276,7 +296,9 @@ int main() {
 	gate.failBuildOf(f);
 	auto seedF = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyF), 120); });
 	check(gate.waitBuilding(f), "build of F started");
+	held = f;
 	expectUnknown(port, kKeyF, "hash with F while F builds");
+	held.clear();
 	gate.release(f);
 	check(seedF.get().status == 500, "POST /seed F whose build fails is a 500");
 	expectUnknown(port, kKeyF, "hash with F after its build failed");

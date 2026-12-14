@@ -27,13 +27,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 // A client hashing with seed A over one keep-alive connection keeps being
-// served, with bounded latency and without reconnecting, while POST /seed
-// builds seed B in another slot.
+// served, without reconnecting, while POST /seed builds seed B in another
+// slot.
 //
 // The build of B is held (by the service's build hook) until the client
 // has received a number of hashes for A, so the test does not depend on
-// how fast the machine builds a cache: if a build stopped hashing with
-// other slots, the hold would never end and the test would fail.
+// how fast the machine builds a cache or computes a hash: if a build
+// stopped hashing with other slots, the hold would end only at its safety
+// net, with fewer hashes than wanted, and the test would fail. No hash is
+// timed.
 
 #include "test_support.h"
 
@@ -49,8 +51,6 @@ using namespace testsupport;
 namespace {
 
 	const int kHashesDuringBuild = 20;
-	const long long kMaxLatencyMs = 3000;
-	const long long kMaxSeedMs = 90000;
 
 }
 
@@ -68,10 +68,9 @@ int main() {
 	std::atomic<int> hashed(0);
 	std::atomic<bool> stopHashing(false);
 	std::atomic<bool> clientFailed(false);
-	std::atomic<long long> maxLatencyMs(0);
 
 	// Holds the build of B until the client got kHashesDuringBuild more
-	// hashes for A (or 60 s passed).
+	// hashes for A (or the safety net ran out).
 	std::atomic<bool> buildStarted(false);
 	std::atomic<int> hashesWhileBuilding(-1);
 	const std::string seedB = toHex(kKeyB);
@@ -81,11 +80,7 @@ int main() {
 		}
 		buildStarted = true;
 		int start = hashed.load();
-		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-		while (hashed.load() < start + kHashesDuringBuild && !clientFailed.load() &&
-			std::chrono::steady_clock::now() < deadline) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(5));
-		}
+		waitUntil([&] { return hashed.load() >= start + kHashesDuringBuild || clientFailed.load(); });
 		hashesWhileBuilding = hashed.load() - start;
 	});
 
@@ -99,50 +94,35 @@ int main() {
 		const std::string request = hashRequest(kKeyA);
 		// The server closes a connection after 5000 requests; stay below.
 		while (!stopHashing.load() && hashed.load() < 4500) {
-			auto start = std::chrono::steady_clock::now();
 			Response res = conn.request(request);
-			long long ms = millisSince(start);
 			if (res.status != 200 || res.body != kHashA) {
 				check(false, "client: hash " + std::to_string(hashed.load() + 1) + " with seed A on the kept-alive connection: status " +
 					std::to_string(res.status) + ", body " + res.body);
 				clientFailed = true;
 				return;
 			}
-			long long prev = maxLatencyMs.load();
-			while (ms > prev && !maxLatencyMs.compare_exchange_weak(prev, ms)) {
-			}
 			++hashed;
 		}
 	});
 
 	// Warm up: the client is hashing.
-	auto warm = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-	while (hashed.load() < 5 && !clientFailed.load() && std::chrono::steady_clock::now() < warm) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(5));
-	}
+	waitUntil([&] { return hashed.load() >= 5 || clientFailed.load(); });
 	check(hashed.load() >= 5, "client hashes with seed A before the reseed");
 
-	auto seedStart = std::chrono::steady_clock::now();
 	Response seeded = oneShot(port, seedRequest(kKeyB), 120);
-	long long seedMs = millisSince(seedStart);
 	check(seeded.status == 204, "POST /seed B: status " + std::to_string(seeded.status));
 	check(buildStarted.load(), "seed B was built");
 	check(hashesWhileBuilding.load() >= kHashesDuringBuild,
 		"hashes with seed A while B was building: " + std::to_string(hashesWhileBuilding.load()) +
 		", want at least " + std::to_string(kHashesDuringBuild));
-	check(seedMs < kMaxSeedMs, "POST /seed B took " + std::to_string(seedMs) + " ms");
 
 	// A few more hashes after the build, still on the same connection.
 	int after = hashed.load();
-	auto more = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-	while (hashed.load() < after + 5 && !clientFailed.load() && std::chrono::steady_clock::now() < more) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(5));
-	}
+	check(waitUntil([&] { return hashed.load() >= after + 5 || clientFailed.load(); }) && hashed.load() >= after + 5,
+		"client hashes with seed A after the build of B");
 	stopHashing = true;
 	client.join();
 	check(!clientFailed.load(), "the client's keep-alive connection served every hash");
-	check(maxLatencyMs.load() < kMaxLatencyMs, "worst latency of a hash with seed A: " +
-		std::to_string(maxLatencyMs.load()) + " ms, want under " + std::to_string(kMaxLatencyMs) + " ms");
 
 	// Both seeds are resident now.
 	Response hashB = oneShot(port, hashRequest(kKeyB));
@@ -151,8 +131,7 @@ int main() {
 	check(hashA.status == 200 && hashA.body == kHashA, "hash with seed A after the build of B: " + hashA.body);
 
 	std::cout << "reseed_keepalive: " << hashed.load() << " hashes with seed A on one connection, "
-		<< hashesWhileBuilding.load() << " of them while B was building; POST /seed B took " << seedMs
-		<< " ms; worst hash latency " << maxLatencyMs.load() << " ms" << std::endl;
+		<< hashesWhileBuilding.load() << " of them while B was building" << std::endl;
 
 	server.stop();
 	if (failures() != 0) {

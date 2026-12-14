@@ -45,10 +45,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // and go-xmr-lib's flow (the 403 or 422, then POST /seed on the same
 // connection, which joins the build, then the retry) gets the right hash with
 // no second build.
+//
+// "At once" means answered while the build is still held: nothing is timed
+// except go-xmr-lib's own 10 s bound for a request, and the test waits for
+// what it can observe (the requests attached to a build, the connections
+// the server holds), so nothing depends on how fast the machine is.
 
 #include "test_support.h"
 
-#include <dirent.h>
 #include <poll.h>
 
 #include <chrono>
@@ -68,8 +72,6 @@ namespace {
 	const char* const kKeyC = "test key 002";
 	// go-xmr-lib's bound for /hash (DefaultRXVerifierTimeout).
 	const int kClientTimeoutSec = 10;
-	// A 403 or 422 needs no hash and no build.
-	const long long kPromptMs = 2000;
 	const int kClients = 200;
 
 	// Holds each build until the test releases it, as in test_slot_builds.
@@ -80,12 +82,17 @@ namespace {
 			++builds_[seedHex];
 			building_ = seedHex;
 			cond_.notify_all();
-			cond_.wait_for(lock, std::chrono::seconds(100), [&] { return released_ == seedHex; });
+			cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return released_ == seedHex; });
 			building_.clear();
 		}
 		bool waitBuilding(const std::string& seedHex) {
 			std::unique_lock<std::mutex> lock(mutex_);
-			return cond_.wait_for(lock, std::chrono::seconds(60), [&] { return building_ == seedHex; });
+			return cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return building_ == seedHex; });
+		}
+		// Whether the build of seedHex is being held right now.
+		bool holding(const std::string& seedHex) {
+			std::lock_guard<std::mutex> lock(mutex_);
+			return building_ == seedHex;
 		}
 		void release(const std::string& seedHex) {
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -104,34 +111,6 @@ namespace {
 		std::map<std::string, int> builds_;
 	};
 
-	int openDescriptors() {
-		int count = 0;
-		DIR* dir = opendir("/proc/self/fd");
-		if (dir == nullptr) {
-			return -1;
-		}
-		while (readdir(dir) != nullptr) {
-			++count;
-		}
-		closedir(dir);
-		return count - 3;
-	}
-
-	// Once it has not changed for 200 ms: the server may still be closing
-	// connections the test has closed.
-	int stableDescriptors() {
-		int last = openDescriptors();
-		int same = 0;
-		auto start = std::chrono::steady_clock::now();
-		while (same < 4 && millisSince(start) < 5000) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-			int now = openDescriptors();
-			same = now == last ? same + 1 : 0;
-			last = now;
-		}
-		return last;
-	}
-
 	long long counter(int port, const std::string& name) {
 		Response res = oneShot(port, httpGet("/info", false), 30);
 		size_t p = res.body.find("\"" + name + "\": ");
@@ -142,31 +121,35 @@ namespace {
 		return atoll(res.body.c_str() + p + name.size() + 4);
 	}
 
-	// One request on a fresh connection, with go-xmr-lib's bound.
-	Response timedRequest(int port, const std::string& request, long long& ms) {
-		auto start = std::chrono::steady_clock::now();
+	// One request on a fresh connection, with go-xmr-lib's bound, that must
+	// be answered while the build of heldSeed is still held.
+	Response promptRequest(int port, BuildGate& gate, const std::string& heldSeed, const std::string& request,
+		const std::string& what) {
 		Response res = oneShot(port, request, kClientTimeoutSec);
-		ms = millisSince(start);
+		check(gate.holding(heldSeed), what + " was answered only after the build was let go");
 		return res;
 	}
 
 	// go-xmr-lib's way to heal a 403 or 422 (RXVerifier.hash): POST /seed on
 	// the same keep-alive connection, which joins the build in progress, and
 	// one retry of the hash. The build is held until release() is called,
-	// so the POST /seed must not be answered before that.
-	void healAfterRefusal(int port, BuildGate& gate, const char* key, const std::string& seedHex, int refusal,
-		const std::string& want, const std::string& what) {
+	// so the POST /seed must not be answered before that: it is attached to
+	// the build, besides the first POST /seed of that seed.
+	void healAfterRefusal(int port, randomx::Service& service, BuildGate& gate, const char* key, const std::string& seedHex,
+		int refusal, const std::string& want, const std::string& what) {
 		RawConn conn;
 		check(conn.open(port, kClientTimeoutSec), what + ": connect");
-		auto start = std::chrono::steady_clock::now();
 		Response first = conn.request(hashRequest(key));
-		long long ms = millisSince(start);
-		check(first.status == refusal && ms < kPromptMs, what + ": first hash: status " + std::to_string(first.status) +
-			" after " + std::to_string(ms) + " ms, want " + std::to_string(refusal) + " at once");
+		check(first.status == refusal, what + ": first hash: status " + std::to_string(first.status) + ", want " +
+			std::to_string(refusal));
+		check(gate.holding(seedHex), what + ": the first hash was answered only after the build was let go");
 		check(conn.send(seedRequest(key)), what + ": send POST /seed");
 		RawConn* c = &conn;
 		auto seeded = std::async(std::launch::async, [c] { return c->read(); });
-		check(seeded.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout,
+		size_t waiting = 0;
+		check(waitUntil([&] { waiting = service.waitingSeedRequests(); return waiting == 2; }),
+			what + ": " + std::to_string(waiting) + " POST /seed requests wait for the build in progress, want 2");
+		check(seeded.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout,
 			what + ": POST /seed waits for the build in progress");
 		gate.release(seedHex);
 		Response seedRes = seeded.get();
@@ -176,8 +159,9 @@ namespace {
 			", body " + retry.body);
 	}
 
-	// Waits, at most limitMs in all, for the answer to the request sent on
-	// each connection. Returns how many were answered with want.
+	// Waits, at most limitMs in all (a safety net), for the answer to the
+	// request sent on each connection. Returns how many were answered with
+	// want.
 	int answeredWith(std::vector<std::unique_ptr<RawConn>>& conns, int want, long long limitMs) {
 		std::vector<bool> done(conns.size(), false);
 		int answered = 0;
@@ -238,13 +222,12 @@ int main() {
 	auto seedA = std::async(std::launch::async, [port] { return oneShot(port, seedRequest(kKeyA), 120); });
 	check(gate.waitBuilding(a), "build of A started");
 	{
-		long long ms = 0;
-		Response res = timedRequest(port, hashRequest(kKeyA), ms);
-		std::cout << "hash with A while the first seed builds: status " << res.status << " after " << ms << " ms" << std::endl;
-		check(res.status == 403 && ms < kPromptMs, "hash before the first seed, while it builds: status " +
-			std::to_string(res.status) + " after " + std::to_string(ms) + " ms, want 403 at once");
+		Response res = promptRequest(port, gate, a, hashRequest(kKeyA), "hash before the first seed, while it builds");
+		std::cout << "hash with A while the first seed builds: status " << res.status << std::endl;
+		check(res.status == 403, "hash before the first seed, while it builds: status " + std::to_string(res.status) +
+			", want 403");
 	}
-	healAfterRefusal(port, gate, kKeyA, a, 403, kHashA, "healing a 403");
+	healAfterRefusal(port, server.service(), gate, kKeyA, a, 403, kHashA, "healing a 403");
 	check(seedA.get().status == 204, "the first POST /seed A");
 	check(gate.builds(a) == 1, "A was built " + std::to_string(gate.builds(a)) + " times, want once");
 
@@ -254,27 +237,22 @@ int main() {
 
 	// 1. A client with go-xmr-lib's 10 s bound gets its 422 at once.
 	{
-		long long ms = 0;
-		Response res = timedRequest(port, hashRequest(kKeyC), ms);
-		std::cout << "hash with C while C builds: status " << res.status << " after " << ms << " ms" << std::endl;
-		check(res.status == 422 && ms < kPromptMs, "hash with C while C builds: status " + std::to_string(res.status) +
-			" after " + std::to_string(ms) + " ms, want 422 at once (-1: no answer within the client's " +
-			std::to_string(kClientTimeoutSec) + " s)");
+		Response res = promptRequest(port, gate, c, hashRequest(kKeyC), "hash with C while C builds");
+		std::cout << "hash with C while C builds: status " << res.status << std::endl;
+		check(res.status == 422, "hash with C while C builds: status " + std::to_string(res.status) +
+			", want 422 (-1: no answer within the client's " + std::to_string(kClientTimeoutSec) + " s)");
 	}
 	{
 		std::vector<std::pair<std::string, std::string>> seedHeader;
 		seedHeader.push_back(std::make_pair(std::string("RandomX-Seed"), c));
-		long long ms = 0;
-		Response res = timedRequest(port, httpPost("/batch", "6869 6869", "application/x.randomx.batch+hex", seedHeader, false), ms);
-		check(res.status == 422 && ms < kPromptMs, "batch with C while C builds: status " + std::to_string(res.status) +
-			" after " + std::to_string(ms) + " ms, want 422 at once");
+		Response res = promptRequest(port, gate, c, httpPost("/batch", "6869 6869", "application/x.randomx.batch+hex", seedHeader, false),
+			"batch with C while C builds");
+		check(res.status == 422, "batch with C while C builds: status " + std::to_string(res.status) + ", want 422");
 	}
 	// Hashes with the resident seed are served meanwhile.
 	{
-		long long ms = 0;
-		Response res = timedRequest(port, hashRequest(kKeyA), ms);
-		check(res.status == 200 && res.body == kHashA && ms < kPromptMs, "hash with A while C builds: status " +
-			std::to_string(res.status) + " after " + std::to_string(ms) + " ms");
+		Response res = promptRequest(port, gate, c, hashRequest(kKeyA), "hash with A while C builds");
+		check(res.status == 200 && res.body == kHashA, "hash with A while C builds: status " + std::to_string(res.status));
 	}
 
 	// 2. Many clients hash with C while it builds: every one is answered at
@@ -282,7 +260,10 @@ int main() {
 	// none of them, although the build is still in progress.
 	{
 		long long abandonedBefore = counter(port, "abandoned_requests");
-		int before = stableDescriptors();
+		// The first POST /seed C is still waiting for its build.
+		int before = -1;
+		check(waitServerConnections(port, 1, before), std::to_string(before) +
+			" connections held before the clients, want 1 (the first POST /seed C)");
 		std::vector<std::unique_ptr<RawConn>> clients;
 		for (int i = 0; i < kClients; ++i) {
 			std::unique_ptr<RawConn> conn(new RawConn());
@@ -290,31 +271,32 @@ int main() {
 			check(conn->send(hashRequest(kKeyC)), "send hash with C " + std::to_string(i));
 			clients.push_back(std::move(conn));
 		}
-		int refused = answeredWith(clients, 422, 5000);
+		int refused = answeredWith(clients, 422, kSafetyNetMs);
 		std::cout << refused << " of " << kClients << " hashes with C answered 422 while C builds" << std::endl;
 		check(refused == kClients, std::to_string(refused) + " of " + std::to_string(kClients) +
-			" hashes with C were answered 422 within 5 s while C builds");
+			" hashes with C were answered 422 while C builds");
+		check(gate.holding(c), "the hashes with C were answered only after the build was let go");
 		check(counter(port, "queued_hashes") == 0, "no hash is queued while C builds");
 		clients.clear();
-		int held = stableDescriptors() - before;
-		std::cout << "descriptors still open after " << kClients << " clients closed: +" << held << std::endl;
-		check(held < kClients / 10, "connections of clients that got a 422 and closed are released while the build "
-			"is held (+" + std::to_string(held) + " descriptors)");
+		int held = -1;
+		bool released = waitServerConnections(port, before, held);
+		std::cout << "connections held after " << kClients << " clients closed: " << held << std::endl;
+		check(released && gate.holding(c), "connections of clients that got a 422 and closed are released while the build "
+			"is held (" + std::to_string(held) + " held, want " + std::to_string(before) + ")");
 		check(counter(port, "abandoned_requests") == abandonedBefore, "no request was left to be abandoned");
 	}
 
 	// 3. go-xmr-lib's flow for a 422: POST /seed C joins the build in
 	// progress, and the retried hash gets C's hash. Releasing the build
 	// answers both POST /seed C requests; C is built once.
-	healAfterRefusal(port, gate, kKeyC, c, 422, wantC, "healing a 422");
+	healAfterRefusal(port, server.service(), gate, kKeyC, c, 422, wantC, "healing a 422");
 	{
 		Response res = seedC.get();
 		check(res.status == 204, "the first POST /seed C: status " + std::to_string(res.status));
 	}
 	check(gate.builds(c) == 1, "C was built " + std::to_string(gate.builds(c)) + " times, want once");
 	{
-		long long ms = 0;
-		Response res = timedRequest(port, hashRequest(kKeyC), ms);
+		Response res = oneShot(port, hashRequest(kKeyC), kClientTimeoutSec);
 		check(res.status == 200 && res.body == wantC, "hash with C after its build: status " + std::to_string(res.status));
 	}
 
