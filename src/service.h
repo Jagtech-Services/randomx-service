@@ -31,6 +31,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string>
 #include <memory>
 #include <cstdint>
+#include <functional>
 
 #define RANDOMX_SERVICE_VERSION "1.1.0"
 
@@ -48,6 +49,9 @@ namespace randomx {
 
 	class Service {
 	public:
+		// threads: hashing workers (each with its own virtual machines);
+		// also the number of threads that initialize a dataset. It does not
+		// limit the number of client connections.
 		// seedSlots: number of concurrently-held seed/cache/dataset slots
 		// (default ServicePrivate::DefaultSeedSlots, i.e. 3). See -seeds in
 		// main.cpp.
@@ -55,14 +59,16 @@ namespace randomx {
 		// RandomX-Algorithm header, as returned by parseAlgorithm(). See
 		// -algo in main.cpp.
 		Service(size_t threads, int flags, size_t seedSlots = 0, int defaultAlgorithm = 0);
+		// Call only after run() has returned (or was never called).
 		~Service();
+		// Serves until stop() is called. Returns false if the address
+		// cannot be bound.
 		bool run(const char* hostname, int port);
+		// Makes run() return. Safe to call from any thread.
 		void stop();
 		// Test fixture override; set before run(). The default is five seconds.
 		void setKeepAliveTimeout(int seconds);
-		// accept() calls that failed for lack of file descriptors or memory
-		// since the service last accepted a connection: 0 while it accepts.
-		// For tests and diagnostics.
+		// Number of failed accepts observed by the listener.
 		unsigned long acceptFailures() const;
 		// Creates a virtual machine for the given variant (0 = rx/0,
 		// 1 = rx/2). It is not bound to a usable seed until
@@ -70,32 +76,12 @@ namespace randomx {
 		randomx_vm* createMachine(int algorithm) const;
 		void destroyMachine(randomx_vm* machine) const;
 
-		// Multi-seed slot management (see doc/API.md and service_private.h
-		// for the eviction policy). Returns true if seed bytes were not
-		// already resident in any slot and reinitSlot() must be called with
-		// the returned victim slot index; returns false (no work needed,
-		// fast path) if the seed was already primed in an existing slot.
-		bool touchSeed(const void* seed, size_t seedSize, size_t& victimSlot);
-		// Actually reinitializes ONLY the given slot's cache+dataset with
-		// the new seed. Only ever called after touchSeed() returns true and
-		// all worker threads have been drained idle by ThreadPool::reseed,
-		// so it never races with in-flight hashing against that slot.
-		void reinitSlot(size_t slot, const void* seed, size_t seedSize);
-		void reinitDataset(size_t slot);
-
-		// Resolves which slot a /hash or /batch request should use. Returns
-		// the slot index, or -1 if the request's RandomX-Seed header (if
-		// present) doesn't match any currently-primed slot. If no header is
-		// present, resolves to the most-recently-activated slot (matches
-		// pre-multi-slot behavior for single-seed clients).
-		// generation receives the slot's reseed counter as of the lookup;
-		// pass it on to bindWorkerToSlot().
-		int resolveSlotForRequest(const httplib::Request& req, uint64_t& generation);
-
 		// Points the worker's VM for the given variant at the given slot's
 		// cache/dataset and returns it, skipping the (cheap, but non-free)
 		// randomx_vm_set_cache/dataset call if that VM is already pointed at
-		// the same generation of the slot.
+		// the same generation of the slot. The caller holds a pin on the
+		// slot (see SeedSlots::acquire), so its contents cannot change
+		// until the hash is done.
 		randomx_vm* bindWorkerToSlot(ServiceWorker& worker, int algorithm, int slot, uint64_t generation) const;
 
 		// Maps "rx/0" / "rx/2" (case-insensitive) to the variant index used
@@ -103,7 +89,6 @@ namespace randomx {
 		static int parseAlgorithm(const std::string& name);
 		static const char* algorithmName(int algorithm);
 
-		bool checkSeed(const httplib::Request& req);
 		void setOrigin(const std::string& origin);
 		void enableLog();
 		bool allowCors(const char* method, const httplib::Request& req, httplib::Response& res);
@@ -111,6 +96,14 @@ namespace randomx {
 		static int getMachineThreads();
 		static size_t getDefaultSeedSlots();
 		int getFlags() const;
+		bool fullMemory() const;
+
+		// Test hook: runs on the slot builder thread right before a slot is
+		// built (after in-flight hashes on it have finished), with the slot
+		// index and the seed in hex. Blocking in it holds the build.
+		void setBuildHook(std::function<void(size_t slot, const std::string& seedHex)> hook);
+		// Number of clients still attached to pending seed builds.
+		size_t waitingSeedRequests() const;
 	private:
 		std::unique_ptr<ServicePrivate> data_;
 	};

@@ -28,10 +28,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // The empty seed is a seed like any other, also as the first one a service
 // is given. In light mode with the JIT compiler it used to be hashed
-// wrongly: virtual machines were created with slot 0's uninitialized cache,
-// so they remembered the empty key with code compiled from invalid state.
-// Creating a machine with that cache also breaks the library's assertion.
-// Compare hashes from each service variant and worker with direct RandomX.
+// wrongly: the virtual machines were created with slot 0's cache before
+// anything had been built into it, so they remembered the empty key with
+// code compiled from an uninitialized cache, and when the empty seed was
+// then built into that slot, the library took the machine for already
+// bound to it and kept that code. A machine that had hashed with another
+// slot in between was right, so the same input could get different hashes
+// from different workers. (Creating a machine with an uninitialized cache
+// also broke the library's rule, which a build with assertions enforces by
+// aborting at startup.)
 
 #include "test_support.h"
 
@@ -43,7 +48,7 @@ using namespace testsupport;
 
 namespace {
 
-	const char* const kInputs[] = { "empty seed check", kInput };
+	const char* const kInputs[] = { "empty seed check", "", kInput };
 
 	// The library's own hashes with the empty seed, from one cache.
 	class EmptySeedReference {
@@ -99,7 +104,7 @@ namespace {
 		int port = server.port();
 		check(oneShot(port, httpPost("/seed", "", kBin), 60).status == 204, what + "POST /seed with the empty seed");
 		Response info = oneShot(port, httpGet("/info", false), 30);
-		check(info.body.find("\"seed\": \"\"") != std::string::npos,
+		check(info.body.find("\"seed\": \"\"") != std::string::npos && info.body.find("\"builds\": 1,") != std::string::npos,
 			what + "/info reports the empty seed as built: " + info.body);
 
 		const std::string empty;
@@ -107,8 +112,8 @@ namespace {
 			bool v2 = std::string(algorithm) == "rx/2";
 			for (const char* input : kInputs) {
 				const std::string want = reference.hash(input, v2);
-				// Several times, so that with more than one worker each gets a
-				// turn, without the seed header and with an explicit empty one.
+				// Several times, so that with more than one worker each of
+				// them gets a turn: without the header, and with an empty one.
 				for (size_t i = 0; i < 2 * workers; ++i) {
 					std::string got = hashWith(port, i % 2 ? &empty : nullptr, algorithm, input);
 					check(got == want, what + algorithm + " hash of \"" + input + "\" with the empty seed: " + got + ", want " + want);
@@ -116,12 +121,11 @@ namespace {
 			}
 		}
 
-		// Another seed, then explicitly select the still-resident empty seed.
+		// Another seed, and the empty one again: both still right.
 		check(oneShot(port, seedRequest(kKeyA)).status == 204, what + "POST /seed A");
 		const std::string seedA = toHex(kKeyA);
 		check(hashWith(port, &seedA, "rx/0", kInput) == kHashA, what + "hash with seed A");
 		check(hashWith(port, &empty, "rx/0", kInput) == reference.hash(kInput, false), what + "hash with the empty seed after seed A");
-
 		server.stop();
 	}
 

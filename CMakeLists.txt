@@ -40,6 +40,7 @@ endif()
 add_library(randomx-service-core STATIC
 src/service.cpp
 src/service_worker.cpp
+src/seed_slots.cpp
 src/thread_pool.cpp)
 
 set_property(TARGET randomx-service-core PROPERTY CXX_STANDARD 11)
@@ -126,6 +127,30 @@ if(UNIX)
   target_link_libraries(randomx-service-test-empty_seed PRIVATE randomx-service-core)
   add_test(NAME empty_seed COMMAND randomx-service-test-empty_seed)
   set_tests_properties(empty_seed PROPERTIES TIMEOUT 300)
+
+  add_executable(randomx-service-test-reseed_keepalive src/test_reseed_keepalive.cpp)
+  set_property(TARGET randomx-service-test-reseed_keepalive PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-reseed_keepalive PRIVATE randomx-service-core)
+  add_test(NAME reseed_keepalive COMMAND randomx-service-test-reseed_keepalive)
+  set_tests_properties(reseed_keepalive PROPERTIES TIMEOUT 300)
+
+  add_executable(randomx-service-test-slot_builds src/test_slot_builds.cpp)
+  set_property(TARGET randomx-service-test-slot_builds PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-slot_builds PRIVATE randomx-service-core)
+  add_test(NAME slot_builds COMMAND randomx-service-test-slot_builds)
+  set_tests_properties(slot_builds PROPERTIES TIMEOUT 300)
+
+  add_executable(randomx-service-test-seed_being_built src/test_seed_being_built.cpp)
+  set_property(TARGET randomx-service-test-seed_being_built PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-seed_being_built PRIVATE randomx-service-core)
+  add_test(NAME seed_being_built COMMAND randomx-service-test-seed_being_built)
+  set_tests_properties(seed_being_built PROPERTIES TIMEOUT 300)
+
+  add_executable(randomx-service-test-seed_waiters src/test_seed_waiters.cpp)
+  set_property(TARGET randomx-service-test-seed_waiters PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-seed_waiters PRIVATE randomx-service-core)
+  add_test(NAME seed_waiters COMMAND randomx-service-test-seed_waiters)
+  set_tests_properties(seed_waiters PROPERTIES TIMEOUT 300)
 endif()
 
 # GNU ld and lld support --wrap. Only the test executable redirects calls.
