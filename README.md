@@ -67,7 +67,7 @@ Each slot holds a 256 MiB cache and, in full-memory mode, a 2080 MiB dataset: pl
 ## Building
 
 ### Linux
-Prerequisites: cmake, make, gcc
+Prerequisites: CMake 3.10 or newer, make, gcc
 ```
 git clone --recursive https://github.com/Jagtech-Services/randomx-service
 cd randomx-service
@@ -75,7 +75,7 @@ cd randomx-service
 ```
 
 ### Windows
-Prerequisites: cmake, Visual Studio
+Prerequisites: CMake 3.10 or newer, Visual Studio
 ```
 git clone --recursive https://github.com/Jagtech-Services/randomx-service
 cd randomx-service
