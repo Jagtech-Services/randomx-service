@@ -263,6 +263,7 @@ int main() {
 	// once, and once they have closed their connections the server holds
 	// none of them, although the build is still in progress.
 	{
+		long long abandonedBefore = counter(port, "abandoned_requests");
 		// The first POST /seed C is still waiting for its build.
 		int before = -1;
 		bool firstWaiting = waitServerConnections(port, 1, before);
@@ -287,6 +288,7 @@ int main() {
 		std::cout << "connections held after " << kClients << " clients closed: " << held << std::endl;
 		check(released && gate.holding(c), "connections of clients that got a 422 and closed are released while the build "
 			"is held (" + std::to_string(held) + " held, want " + std::to_string(before) + ")");
+		check(counter(port, "abandoned_requests") == abandonedBefore, "no request was left to be abandoned");
 	}
 
 	// 3. go-xmr-lib's flow for a 422: POST /seed C joins the build in

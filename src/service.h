@@ -46,6 +46,7 @@ namespace randomx {
 
 	struct ServiceWorker;
 	struct ServicePrivate;
+	struct HashJob;
 
 	class Service {
 	public:
@@ -105,9 +106,15 @@ namespace randomx {
 		// built (after in-flight hashes on it have finished), with the slot
 		// index and the seed in hex. Blocking in it holds the build.
 		void setBuildHook(std::function<void(size_t slot, const std::string& seedHex)> hook);
+		// Test hook: runs on a hash worker right before it computes a /hash
+		// or /batch request it has not dropped (see the check for a client
+		// that has gone away in computeHashJob). Blocking in it holds the
+		// worker, and the requests queued behind it.
+		void setHashHook(std::function<void()> hook);
 		// Number of clients still attached to pending seed builds.
 		size_t waitingSeedRequests() const;
 	private:
+		void computeHashJob(ServiceWorker& worker, HashJob& job);
 		std::unique_ptr<ServicePrivate> data_;
 	};
 
