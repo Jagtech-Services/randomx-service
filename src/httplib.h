@@ -1680,6 +1680,41 @@ inline bool read_content_chunked(Stream &strm, ContentReceiverCore out) {
   return true;
 }
 
+// Whether the Connection header lists option: it holds a comma-separated
+// list of case-insensitive tokens, possibly over several header lines (RFC
+// 9110 section 7.6.1), so "Connection: Close" and "Connection: TE, close"
+// both ask to close.
+inline bool has_connection_option(const Headers &headers, const char *option) {
+  auto option_len = strlen(option);
+  auto range = headers.equal_range("Connection");
+  for (auto it = range.first; it != range.second; ++it) {
+    const auto &value = it->second;
+    size_t begin = 0;
+    while (begin <= value.size()) {
+      auto comma = value.find(',', begin);
+      if (comma == std::string::npos) { comma = value.size(); }
+      auto b = begin;
+      auto e = comma;
+      while (b < e && (value[b] == ' ' || value[b] == '\t')) {
+        ++b;
+      }
+      while (e > b && (value[e - 1] == ' ' || value[e - 1] == '\t')) {
+        --e;
+      }
+      if (e - b == option_len) {
+        size_t i = 0;
+        while (i < option_len && ::tolower(static_cast<unsigned char>(value[b + i])) ==
+                                     ::tolower(static_cast<unsigned char>(option[i]))) {
+          ++i;
+        }
+        if (i == option_len) { return true; }
+      }
+      begin = comma + 1;
+    }
+  }
+  return false;
+}
+
 inline bool is_chunked_transfer_encoding(const Headers &headers) {
   return !strcasecmp(get_header_value(headers, "Transfer-Encoding", 0, ""),
                      "chunked");
@@ -2544,7 +2579,8 @@ inline bool parse_request_line(const char *s, Request &req) {
 // noted:
 //  - request line: at most CPPHTTPLIB_REQUEST_URI_MAX_LENGTH bytes with its
 //    CRLF, else 414 once the headers are read; a line with no LF in its
-//    first CPPHTTPLIB_HEADER_MAX_LENGTH bytes is a 414 at once
+//    first CPPHTTPLIB_HEADER_MAX_LENGTH bytes is a 414 at once. New: up to
+//    four empty lines (CRLF) before it are skipped; more are a 400
 //  - header lines: at most CPPHTTPLIB_HEADER_MAX_LENGTH bytes each and
 //    CPPHTTPLIB_HEADER_MAX_COUNT of them, else 400
 //  - new: the request line and the header lines together hold at most
@@ -2582,6 +2618,7 @@ public:
     state_ = RequestLine;
     status_ = -1;
     uri_too_long_ = false;
+    empty_lines_ = 0;
     header_lines_ = 0;
     head_bytes_ = 0;
     remaining_ = 0;
@@ -2612,6 +2649,17 @@ public:
       size_t len = 0;
       switch (state_) {
       case RequestLine: {
+        // Empty lines before a request line are skipped, as RFC 9112
+        // section 2.2 asks (a client may end a POST body with an extra
+        // CRLF), but only a few, and they do not start a request.
+        if (avail > 0 && p[0] == '\r') {
+          if (avail < 2) { return NeedMore; }
+          if (p[1] == '\n') {
+            if (++empty_lines_ > kMaxEmptyLines) { return fail(400); }
+            pos += 2;
+            break;
+          }
+        }
         auto line = find_line(p, avail, CPPHTTPLIB_HEADER_MAX_LENGTH, len);
         if (line == LineIncomplete) { return NeedMore; }
         if (line == LineTooLong) { return fail(414); }
@@ -2796,9 +2844,13 @@ private:
     return NeedMore;
   }
 
+  // Empty lines skipped before a request line, at most kMaxEmptyLines.
+  static const int kMaxEmptyLines = 4;
+
   State state_;
   int status_;
   bool uri_too_long_;
+  int empty_lines_;
   size_t header_lines_;
   // Bytes of the request line and the header lines read so far.
   size_t head_bytes_;
@@ -3332,11 +3384,10 @@ inline bool Server::write_response(Stream &strm, bool last_connection,
   }
 
   // Headers
-  if (last_connection || req.get_header_value("Connection") == "close") {
+  if (last_connection ||
+      detail::has_connection_option(req.headers, "close")) {
     res.set_header("Connection", "close");
-  }
-
-  if (!last_connection && req.get_header_value("Connection") == "Keep-Alive") {
+  } else if (detail::has_connection_option(req.headers, "keep-alive")) {
     res.set_header("Connection", "Keep-Alive");
   }
 
@@ -4054,11 +4105,11 @@ inline void Server::handle(detail::ServerConnection *conn, int status) {
     res.status = status;
     ex->connection_close = true;
   } else {
-    if (req.get_header_value("Connection") == "close") {
+    if (detail::has_connection_option(req.headers, "close")) {
       ex->connection_close = true;
     }
     if (req.version == "HTTP/1.0" &&
-        req.get_header_value("Connection") != "Keep-Alive") {
+        !detail::has_connection_option(req.headers, "keep-alive")) {
       ex->connection_close = true;
     }
   }
