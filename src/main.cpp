@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
 	try {
 		std::cout << "Initializing service..." << std::endl;
 		randomx::Service svc(threads, flags, (size_t)seeds, algorithm);
+		std::cout << "Build: " << randomx::Service::buildId() << ", RandomX " << randomx::Service::randomxVersion() << std::endl;
 		std::cout << "Threads: " << threads << ", Flags: " << svc.getFlags() << ", Seed slots: " << seeds
 			<< ", Default algorithm: " << randomx::Service::algorithmName(algorithm) << std::endl;
 		if (!origin.empty()) {

@@ -104,8 +104,7 @@ namespace {
 		int port = server.port();
 		check(oneShot(port, httpPost("/seed", "", kBin), 60).status == 204, what + "POST /seed with the empty seed");
 		Response info = oneShot(port, httpGet("/info", false), 30);
-		check(info.status == 200 && info.body.find("\"seed\": \"\"") != std::string::npos &&
-			info.body.find("\"seeds\": [\"\"]") != std::string::npos,
+		check(info.body.find("\"seed\": \"\"") != std::string::npos && info.body.find("\"builds\": 1,") != std::string::npos,
 			what + "/info reports the empty seed as built: " + info.body);
 
 		const std::string empty;

@@ -112,6 +112,16 @@ namespace {
 		std::map<std::string, int> builds_;
 	};
 
+	long long counter(int port, const std::string& name) {
+		Response res = oneShot(port, httpGet("/info", false), 30);
+		size_t p = res.body.find("\"" + name + "\": ");
+		if (res.status != 200 || p == std::string::npos) {
+			check(false, "/info has " + name + ": " + res.body);
+			return -1;
+		}
+		return atoll(res.body.c_str() + p + name.size() + 4);
+	}
+
 	// One request on a fresh connection, with go-xmr-lib's bound, that must
 	// be answered while the build of heldSeed is still held.
 	Response promptRequest(int port, BuildGate& gate, const std::string& heldSeed, const std::string& request,
@@ -270,6 +280,7 @@ int main() {
 		check(refused == kClients, std::to_string(refused) + " of " + std::to_string(kClients) +
 			" hashes with C were answered 422 while C builds");
 		check(gate.holding(c), "the hashes with C were answered only after the build was let go");
+		check(counter(port, "queued_hashes") == 0, "no hash is queued while C builds");
 		clients.clear();
 		int held = -1;
 		bool released = waitServerConnections(port, before, held);

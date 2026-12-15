@@ -356,7 +356,7 @@ namespace {
 #ifdef __linux__
 		Response sample = oneShot(port, httpGet("/info", false), 30);
 		const size_t answerSize = sample.headers.size() + sample.body.size();
-		check(sample.status == 200 && answerSize > 100, "GET /info for the size of an answer");
+		check(sample.status == 200 && answerSize > 300, "GET /info for the size of an answer");
 		struct Case {
 			const char* what;
 			int sendBuffer;
