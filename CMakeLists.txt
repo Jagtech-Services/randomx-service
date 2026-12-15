@@ -130,6 +130,12 @@ if(UNIX)
   add_test(NAME fd_exhaustion COMMAND randomx-service-test-fd_exhaustion)
   set_tests_properties(fd_exhaustion PROPERTIES TIMEOUT 300)
 
+  add_executable(randomx-service-test-light_fallback src/test_light_fallback.cpp)
+  set_property(TARGET randomx-service-test-light_fallback PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-light_fallback PRIVATE randomx-service-core)
+  add_test(NAME light_fallback COMMAND randomx-service-test-light_fallback)
+  set_tests_properties(light_fallback PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
   add_executable(randomx-service-test-slow_clients src/test_slow_clients.cpp)
   set_property(TARGET randomx-service-test-slow_clients PROPERTY CXX_STANDARD 11)
   target_link_libraries(randomx-service-test-slow_clients PRIVATE randomx-service-core)
