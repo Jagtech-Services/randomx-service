@@ -85,6 +85,12 @@ add_test(NAME algorithm_reference_vectors COMMAND randomx-service-algorithms-tes
 set_tests_properties(algorithm_reference_vectors PROPERTIES TIMEOUT 300)
 
 if(UNIX)
+  add_executable(randomx-service-test-http_hardening src/test_http_hardening.cpp)
+  set_property(TARGET randomx-service-test-http_hardening PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-http_hardening PRIVATE randomx-service-core)
+  add_test(NAME http_hardening COMMAND randomx-service-test-http_hardening)
+  set_tests_properties(http_hardening PROPERTIES TIMEOUT 300)
+
   add_executable(randomx-service-test-empty_seed src/test_empty_seed.cpp)
   set_property(TARGET randomx-service-test-empty_seed PROPERTY CXX_STANDARD 11)
   target_link_libraries(randomx-service-test-empty_seed PRIVATE randomx-service-core)
