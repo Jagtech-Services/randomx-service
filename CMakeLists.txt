@@ -48,6 +48,32 @@ target_link_libraries(randomx-service-core
   PUBLIC randomx
   PUBLIC ${CMAKE_THREAD_LIBS_INIT})
 
+# What GET /info reports as "build" and "randomx": git describe of this
+# repository and of the RandomX submodule, taken when CMake configures the
+# build directory.
+find_package(Git QUIET)
+function(randomx_service_describe dir out)
+  set(value "unknown")
+  if(GIT_FOUND)
+    execute_process(COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
+      WORKING_DIRECTORY ${dir}
+      OUTPUT_VARIABLE described
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+      RESULT_VARIABLE result)
+    if(result EQUAL 0 AND described)
+      string(REGEX REPLACE "[^A-Za-z0-9._+-]" "_" value "${described}")
+    endif()
+  endif()
+  set(${out} "${value}" PARENT_SCOPE)
+endfunction()
+randomx_service_describe("${CMAKE_CURRENT_SOURCE_DIR}" RANDOMX_SERVICE_BUILD)
+randomx_service_describe("${CMAKE_CURRENT_SOURCE_DIR}/RandomX" RANDOMX_SERVICE_RANDOMX)
+message(STATUS "randomx-service build ${RANDOMX_SERVICE_BUILD}, RandomX ${RANDOMX_SERVICE_RANDOMX}")
+target_compile_definitions(randomx-service-core PRIVATE
+  RANDOMX_SERVICE_BUILD="${RANDOMX_SERVICE_BUILD}"
+  RANDOMX_SERVICE_RANDOMX="${RANDOMX_SERVICE_RANDOMX}")
+
 add_executable(${PROJECT_NAME}
 src/main.cpp)
 

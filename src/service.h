@@ -33,7 +33,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cstdint>
 #include <functional>
 
-#define RANDOMX_SERVICE_VERSION "1.1.0"
+#define RANDOMX_SERVICE_VERSION "1.2.0"
 
 namespace httplib {
 	struct Request;
@@ -97,6 +97,9 @@ namespace randomx {
 		static size_t getDefaultSeedSlots();
 		int getFlags() const;
 		bool fullMemory() const;
+		// git describe of this build and of its RandomX library.
+		static const char* buildId();
+		static const char* randomxVersion();
 
 		// Test hook: runs on the slot builder thread right before a slot is
 		// built (after in-flight hashes on it have finished), with the slot
