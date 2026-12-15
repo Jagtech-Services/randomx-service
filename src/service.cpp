@@ -144,6 +144,32 @@ namespace randomx {
 		return data_->slots_.fullMemory();
 	}
 
+#ifndef RANDOMX_SERVICE_BUILD
+#define RANDOMX_SERVICE_BUILD "unknown"
+#endif
+#ifndef RANDOMX_SERVICE_RANDOMX
+#define RANDOMX_SERVICE_RANDOMX "unknown"
+#endif
+
+	const char* Service::buildId() {
+		return RANDOMX_SERVICE_BUILD;
+	}
+
+	const char* Service::randomxVersion() {
+		return RANDOMX_SERVICE_RANDOMX;
+	}
+
+	static const char* slotStateName(SeedSlots::State state) {
+		switch (state) {
+		case SeedSlots::State::Ready:
+			return "ready";
+		case SeedSlots::State::Building:
+			return "building";
+		default:
+			return "empty";
+		}
+	}
+
 	void Service::setBuildHook(std::function<void(size_t, const std::string&)> hook) {
 		data_->slots_.setBuildHook(hook);
 	}
@@ -455,24 +481,69 @@ namespace randomx {
 				SeedSlots::Snapshot snap = data_->slots_.snapshot();
 				std::stringstream info;
 				info << "{\n";
-				info << "\t\"randomx_service\": \"v" RANDOMX_SERVICE_VERSION "\",\n";
-				info << "\t\"algorithm\": \"" << algorithmName(data_->defaultAlgorithm_) << "\",\n";
-				info << "\t\"algorithms\": [\"rx/0\", \"rx/2\"],\n";
-				info << "\t\"threads\": " << data_->threads_ << ",\n";
-				info << "\t\"seed\": ";
+				info << "	\"randomx_service\": \"v" RANDOMX_SERVICE_VERSION "\",\n";
+				info << "	\"build\": \"" << buildId() << "\",\n";
+				info << "	\"randomx\": \"" << randomxVersion() << "\",\n";
+				// "algorithm" is the variant used when a request doesn't
+				// name one; "algorithms" is everything a request may ask
+				// for with the RandomX-Algorithm header. Clients that
+				// predate rx/2 only read the former.
+				info << "	\"algorithm\": \"" << algorithmName(data_->defaultAlgorithm_) << "\",\n";
+				info << "	\"algorithms\": [\"rx/0\", \"rx/2\"],\n";
+				info << "	\"threads\": " << data_->threads_ << ",\n";
+				// "light" is cache-only: every hash computes dataset items
+				// on the fly, several times slower than "full-memory".
+				info << "	\"mode\": \"" << (data_->slots_.fullMemory() ? "full-memory" : "light") << "\",\n";
+				info << "	\"flags\": " << (int)data_->slots_.flags() << ",\n";
+				// Backward-compatible: "seed" keeps reporting a single hex
+				// string (the most-recently-activated slot's seed) or null,
+				// exactly like the pre-multi-slot wire format. A slot being
+				// rebuilt right now is reported as null.
+				info << "	\"seed\": ";
 				if (snap.hasCurrent) {
 					info << "\"" << snap.currentSeed << "\"";
-				} else {
+				}
+				else {
 					info << "null";
 				}
-				info << ",\n\t\"seeds\": [";
+				// Every seed that can be hashed with right now, most
+				// recently used first.
+				info << ",\n	\"seeds\": [";
 				for (size_t i = 0; i < snap.seeds.size(); ++i) {
-					if (i > 0) { info << ", "; }
+					if (i > 0) {
+						info << ", ";
+					}
 					info << "\"" << snap.seeds[i] << "\"";
 				}
 				info << "],\n";
-				info << "\t\"seed_slots\": " << data_->slots_.size() << ",\n";
-				info << "\t\"hashes\": " << data_->hashes_.load() << "\n";
+				info << "	\"seed_slots\": " << snap.slots.size() << ",\n";
+				// Every slot: "ready" (hashes with its seed are served),
+				// "building" (its seed is being built, and hashes with it are
+				// a 422 until the build is done, or a 403 while no seed has
+				// been built yet; the seed it held before is gone, so hashes
+				// with that one are a 422 too) or "empty".
+				info << "	\"slots\": [";
+				for (size_t i = 0; i < snap.slots.size(); ++i) {
+					const SeedSlots::SlotInfo& slot = snap.slots[i];
+					info << (i > 0 ? ",\n" : "\n") << "		{\"slot\": " << i << ", \"state\": \"" << slotStateName(slot.state)
+						<< "\", \"seed\": ";
+					if (slot.state == SeedSlots::State::Empty) {
+						info << "null}";
+					}
+					else {
+						info << "\"" << slot.seedHex << "\"}";
+					}
+				}
+				info << "\n	],\n";
+				// Completed slot builds since startup, and how long the
+				// last one took.
+				info << "	\"builds\": " << snap.builds << ",\n";
+				info << "	\"last_build_ms\": " << snap.lastBuildMs << ",\n";
+				// Hash requests waiting for a hash worker right now.
+				info << "	\"queued_hashes\": " << data_->pool_->queued() << ",\n";
+				// "hashes" stays last: clients match "hashes": N followed
+				// by a newline.
+				info << "	\"hashes\": " << data_->hashes_.load() << "\n";
 				info << "}\n";
 				res.set_content(info.str(), "application/json");
 			})
