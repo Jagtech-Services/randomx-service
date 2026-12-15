@@ -27,72 +27,34 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "service_worker.h"
-#include "thread_pool.h"
 #include "service.h"
 
 namespace randomx {
 
-	ServiceWorker::ServiceWorker(ThreadPool& pool, unsigned id) :
-		pool_(pool),
-		idle_(true),
+	ServiceWorker::ServiceWorker(const Service& svc, unsigned id) :
+		svc_(svc),
 		id_(id)
 	{
+		vmSlot_[0] = vmSlot_[1] = -1;
+		vmGeneration_[0] = vmGeneration_[1] = 0;
 		// Both machines are created up front so that an allocation failure
 		// stops the service at startup instead of failing the first request
 		// that asks for the other variant.
 		vms_[0] = nullptr;
 		vms_[1] = nullptr;
 		try {
-			vms_[0] = pool.getService().createMachine(0);
-			vms_[1] = pool.getService().createMachine(1);
+			vms_[0] = svc.createMachine(0);
+			vms_[1] = svc.createMachine(1);
 		}
 		catch (...) {
-			if (vms_[0] != nullptr) {
-				pool.getService().destroyMachine(vms_[0]);
-			}
+			svc.destroyMachine(vms_[0]);
 			throw;
 		}
 	}
 
 	ServiceWorker::~ServiceWorker() {
-		pool_.getService().destroyMachine(vms_[0]);
-		pool_.getService().destroyMachine(vms_[1]);
+		svc_.destroyMachine(vms_[0]);
+		svc_.destroyMachine(vms_[1]);
 	}
 
-	void ServiceWorker::operator()() {
-		for (;;) {
-			{
-				std::unique_lock<std::mutex> lock(mutex_);
-				idle_ = true;
-				cond_.notify_one();
-			}
-			std::function<void(ServiceWorker&)> fn;
-			{
-				std::unique_lock<std::mutex> lock(pool_.mutex_);
-				pool_.cond_.wait(
-					lock, [&] { return (!pool_.reseeding_ && !pool_.jobs_.empty()) || pool_.shutdown_; });
-
-				if (pool_.shutdown_ && pool_.jobs_.empty()) { break; }
-
-				fn = pool_.jobs_.front();
-				pool_.jobs_.pop_front();
-				idle_ = false;
-			}
-			fn(*this);
-		}
-	}
-
-	void ServiceWorker::waitIdle() {
-		std::unique_lock<std::mutex> lock(mutex_);
-		cond_.wait(
-			lock, [&] { return idle_; });
-	}
-
-	void ServiceWorker::setIdle(bool idle) {
-		{
-			std::unique_lock<std::mutex> lock(mutex_);
-			idle_ = idle;
-		}
-		cond_.notify_all();
-	}
 }

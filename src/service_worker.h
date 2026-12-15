@@ -28,52 +28,37 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
-#include <mutex>
-#include <condition_variable>
+#include <cstdint>
 
 struct randomx_vm;
 
 namespace randomx {
 
-	class ThreadPool;
+	class Service;
 
+	// One hashing worker: a thread of the hash pool (see thread_pool.h) and
+	// its virtual machines. A worker computes one /hash or /batch request at
+	// a time and never touches a socket.
 	struct ServiceWorker {
-		ServiceWorker(ThreadPool& pool, unsigned id);
+		ServiceWorker(const Service& svc, unsigned id);
 		~ServiceWorker();
 
 		ServiceWorker(const ServiceWorker&) = delete;
-
 		ServiceWorker& operator=(ServiceWorker const&) = delete;
 
-		void operator()();
-
-		void waitIdle();
-
-		// Explicitly set this worker's idle_ flag and wake any sibling
-		// blocked in waitIdle() on it. Used by ThreadPool::reseed() to let
-		// a worker that is blocked waiting for the single-flight
-		// reseedMutex_ (rather than genuinely busy hashing) present as
-		// idle to a sibling's drain loop -- see the comment in reseed()
-		// for why this is required to avoid a deadlock between two
-		// concurrent reseed() calls.
-		void setIdle(bool idle);
-
+		const Service& svc_;
+		unsigned id_;
 		// One virtual machine per RandomX variant (indexed by Algorithm).
 		randomx_vm* vms_[2];
-		ThreadPool& pool_;
-		bool idle_;
-		std::condition_variable cond_;
-		std::mutex mutex_;
-		unsigned id_;
 		// Which seed slot each VM is currently pointed at (-1 = not yet
 		// bound), and the slot generation it was bound at. Lets
 		// Service::bindWorkerToSlot skip a redundant
 		// randomx_vm_set_cache/dataset call when consecutive jobs on this
-		// worker use the same slot and that slot has not been reseeded in
+		// worker use the same slot and that slot has not been rebuilt in
 		// between. Only ever read/written by the worker's own thread while
 		// it is processing a job, so no locking is needed.
-		int vmSlot_[2] = { -1, -1 };
-		uint64_t vmGeneration_[2] = { 0, 0 };
+		int vmSlot_[2];
+		uint64_t vmGeneration_[2];
 	};
 
 }
