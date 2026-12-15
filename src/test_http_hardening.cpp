@@ -227,6 +227,26 @@ namespace {
 		return httpPost("/hash", kInput, kBin, headers, false);
 	}
 
+	// The head of a hash request for kInput (its request line, header
+	// lines and the blank line after them), padded with header lines to
+	// exactly `size` bytes.
+	std::string headOfSize(size_t size) {
+		std::string head = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nConnection: close\r\nContent-Length: " +
+			std::to_string(std::string(kInput).size()) + "\r\n";
+		// A padding line is "X-Pad: ", its value and CRLF: 9 bytes or more.
+		size_t left = size - head.size() - 2;
+		while (left > 0) {
+			size_t line = left < 8000 ? left : 8000;
+			if (left - line > 0 && left - line < 9) {
+				line -= 9;
+			}
+			head += "X-Pad: " + std::string(line - 9, 'a') + "\r\n";
+			left -= line;
+		}
+		return head + "\r\n";
+	}
+
 	// The status at once, and the connection is closed after it.
 	void expectClosedWith(const std::string& request, int want, const std::string& what) {
 		RawConn conn;
@@ -237,6 +257,37 @@ namespace {
 		check(res.status == want && ms < kServiceDeadlineMs, what + ": status " + std::to_string(res.status) + " after " +
 			std::to_string(ms) + " ms, want " + std::to_string(want) + " at once");
 		check(closedAfter(conn, res, start), what + ": the connection is closed after the " + std::to_string(want));
+	}
+
+	// The request line and the header lines together may hold 16 KiB: more
+	// is a 431. Only each line (8 KiB) and their number (100) used to be
+	// limited, so a connection could hold 100 lines of 8 KiB, 40 times a
+	// body, until its request deadline.
+	void headLimit() {
+		{
+			std::string head = headOfSize(16384);
+			check(head.size() == 16384, "a head of 16384 bytes");
+			Response res = oneShot(port, head + kInput, 30);
+			check(res.status == 200 && res.body == kHashA, "head of 16384 bytes: status " + std::to_string(res.status));
+		}
+		expectClosedWith(headOfSize(16385) + kInput, 431, "head of 16385 bytes");
+		expectClosedWith(hashWithHeader("X-Pad", std::string(8180, 'a') + "\r\nX-Pad2: " + std::string(8180, 'b')), 431,
+			"two header lines of 8 KiB");
+		{
+			std::string request = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+			for (int i = 0; i < 98; ++i) {
+				request += "X-Pad: " + std::string(8192 - 9, 'a') + "\r\n";
+			}
+			expectClosedWith(request + "Content-Length: 0\r\n\r\n", 431, "98 header lines of 8192 bytes");
+		}
+		// Answered when the bytes over the limit are there, not when the
+		// line they belong to is complete (or the request deadline passes).
+		expectClosedWith("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: " + std::string(8000, 'a') + "\r\nX-Pad2: " +
+			std::string(8000, 'b') + "\r\nX-Pad3: " + std::string(1000, 'c'), 431, "head over 16 KiB that stops in a header line");
+		// A request line too long as well is still a 414.
+		expectClosedWith("GET /" + std::string(1000, 'a') + " HTTP/1.1\r\nX-Pad: " + std::string(8000, 'a') + "\r\nX-Pad2: " +
+			std::string(8000, 'b') + "\r\n\r\n", 414, "request line over 256 bytes with a head over 16 KiB");
+		expectAlive("heads over 16 KiB");
 	}
 
 	void headerLimits() {
@@ -288,6 +339,53 @@ namespace {
 			"\r\n" + end + kInput;
 	}
 
+	// A 400 at once, and the connection is closed after it (the rest of
+	// it cannot be read as requests).
+	void expectRefusedLine(const std::string& request, const std::string& what) {
+		RawConn conn;
+		check(conn.open(port, 10), what + ": connect");
+		auto start = std::chrono::steady_clock::now();
+		Response res = conn.request(request);
+		long long ms = millisSince(start);
+		check(res.status == 400 && ms < kServiceDeadlineMs, what + ": status " + std::to_string(res.status) + " after " +
+			std::to_string(ms) + " ms, want 400 at once");
+		check(closedAfter(conn, res, start), what + ": the connection is closed after the 400");
+	}
+
+	// Malformed header lines are a 400; they used to be skipped, so the
+	// service could read the headers differently from a proxy in front of
+	// it. Bare LF line ends are refused everywhere, as they already were
+	// in the request line and in chunked bodies.
+	void malformedHeaderLines() {
+		expectRefusedLine(hashWithLines("X-No-Colon\r\n"), "header line without a colon");
+		expectRefusedLine(hashWithLines(": no name\r\n"), "header line with an empty name");
+		expectRefusedLine(hashWithLines("X-Space : v\r\n"), "space before the colon");
+		expectRefusedLine(hashWithLines("X-Tab\t: v\r\n"), "tab before the colon");
+		expectRefusedLine(hashWithLines("X(A): v\r\n"), "header name that is not a token");
+		expectRefusedLine(hashWithLines("X-A: v\r\n continued\r\n"), "obs-fold continuation line (space)");
+		expectRefusedLine(hashWithLines("X-A: v\r\n\tcontinued\r\n"), "obs-fold continuation line (tab)");
+		expectRefusedLine("POST /hash HTTP/1.1\r\n Host: 127.0.0.1\r\n\r\n", "white space before the first header line");
+		expectRefusedLine(hashWithLines("X-A: v\n"), "header line ending in a bare LF");
+		expectRefusedLine("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\nContent-Type: application/x.randomx+bin\n"
+			"Content-Length: 3\n\nabc", "every header line ending in a bare LF");
+		expectRefusedLine(hashWithLines("", "\n"), "blank line of a bare LF");
+		expectRefusedLine(hashWithLines("X-A: a\rb\r\n"), "CR in a header value");
+		expectRefusedLine(hashWithLines(std::string("X-A: a") + '\0' + "b\r\n"), "NUL in a header value");
+		expectRefusedLine(hashWithLines("X-A: a\x01" "b\r\n"), "control character in a header value");
+		expectRefusedLine("GET /info HTTP/1.1\n\r\n", "request line ending in a bare LF");
+		// A framing header the service skipped while a proxy may not.
+		expectRefusedLine("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nTransfer-Encoding : chunked\r\nContent-Length: 3\r\n\r\nabc",
+			"Transfer-Encoding with a space before the colon");
+		// Still fine: a value with tabs and bytes over 0x7f, and an empty one.
+		{
+			Response res = oneShot(port, hashWithLines("X-Text: caf\xc3\xa9\tand\ttabs\r\nX-Empty:\r\n"), 30);
+			check(res.status == 200 && res.body == kHashA, "header values with tabs and UTF-8: status " +
+				std::to_string(res.status));
+		}
+		expectAlive("malformed header lines");
+	}
+
 	// A body is hashed as it is sent, so one in a content coding is a 415.
 	// Only "Content-Encoding: gzip" in exactly that spelling used to be:
 	// with any other coding or spelling a client that compresses its
@@ -335,6 +433,8 @@ int main() {
 	ambiguousFraming();
 	emptyInputs();
 	headerLimits();
+	headLimit();
+	malformedHeaderLines();
 	contentCodings();
 
 	server.stop();
