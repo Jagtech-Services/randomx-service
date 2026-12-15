@@ -67,10 +67,6 @@ namespace randomx {
 		bool run(const char* hostname, int port);
 		// Makes run() return. Safe to call from any thread.
 		void stop();
-		// Test fixture override; set before run(). The default is five seconds.
-		void setKeepAliveTimeout(int seconds);
-		// Number of failed accepts observed by the listener.
-		unsigned long acceptFailures() const;
 		// Creates a virtual machine for the given variant (0 = rx/0,
 		// 1 = rx/2). It is not bound to a usable seed until
 		// bindWorkerToSlot() points it at one.
@@ -103,18 +99,43 @@ namespace randomx {
 		static const char* randomxVersion();
 
 		// Test hook: runs on the slot builder thread right before a slot is
-		// built (after in-flight hashes on it have finished), with the slot
-		// index and the seed in hex. Blocking in it holds the build.
+		// built (after in-flight hashes on it have finished, and with the
+		// builder at its build priority), with the slot index and the seed
+		// in hex. Blocking in it holds the build.
 		void setBuildHook(std::function<void(size_t slot, const std::string& seedHex)> hook);
+
 		// Test hook: runs on a hash worker right before it computes a /hash
 		// or /batch request it has not dropped (see the check for a client
 		// that has gone away in computeHashJob). Blocking in it holds the
 		// worker, and the requests queued behind it.
 		void setHashHook(std::function<void()> hook);
-		// Number of clients still attached to pending seed builds.
+
+		// How long an idle keep-alive connection is kept for its next
+		// request (default 5 s). For tests; set it before run().
+		void setKeepAliveTimeout(int seconds);
+
+		// POST /seed requests waiting for a build that is queued or
+		// running (a request whose client has gone is dropped from it). For
+		// tests and diagnostics.
 		size_t waitingSeedRequests() const;
+
+		// accept() calls that failed for lack of file descriptors or memory
+		// since the service last accepted a connection: 0 while it accepts.
+		// For tests and diagnostics.
+		unsigned long acceptFailures() const;
+
+		// Builds run this much lower in priority than hashing: on Linux the
+		// builder thread and the threads that initialize a dataset get a
+		// nice value this much higher (at most 19). 0 leaves their priority
+		// as it is; no effect on other systems. Set it before the first
+		// build (see -build-nice in main.cpp).
+		// Values outside 0 through 19 are clamped.
+		void setBuildNice(int nice);
+		static int getDefaultBuildNice();
+		static bool buildNiceSupported();
 	private:
 		void computeHashJob(ServiceWorker& worker, HashJob& job);
+
 		std::unique_ptr<ServicePrivate> data_;
 	};
 
