@@ -20,16 +20,20 @@ job dispatch -> ThreadPool::reseed().
 
 Design notes:
   - RANDOMX_FLAG_DEFAULT (flags = 0) is used so cache init is cheap
-    (Argon2 over a few hundred bytes) and no full dataset is built, so
-    this test runs in well under a second once the race itself isn't
-    hanging.
-  - Every blocking network call (httplib::Client) carries its own short
+    and no full dataset is built, so this test runs in a few seconds
+    once the race itself isn't hanging.
+  - Every blocking network call (httplib::Client) carries its own
     socket timeout, so a deadlocked daemon causes the *client* calls to
-    fail fast with a timeout rather than hang the test process.
+    fail with a timeout rather than hang the test process. The timeouts
+    are safety nets only, far longer than the test takes on a slow or
+    loaded machine: nothing here depends on how fast it is.
   - A hard outer watchdog thread additionally guarantees the whole test
     process exits (reporting failure) within a fixed wall-clock budget
     no matter what, as defense in depth against any other way the
     daemon could wedge.
+  - The server listens on a port the kernel chose (testport::freePort),
+    and the test waits for it to answer, or for run() to return because
+    the port was taken meanwhile; then it tries another port.
   - On detecting a deadlock, the process calls std::_Exit() directly
     instead of returning normally: the daemon's worker threads may be
     unjoinable forever, and letting `Service`/`ThreadPool` destructors
@@ -39,26 +43,20 @@ Design notes:
 
 #include "service.h"
 #include "httplib.h"
+#include "test_free_port.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
-
-#if defined(_WIN32)
-#include <process.h>
-#define GETPID() _getpid()
-#else
-#include <unistd.h>
-#define GETPID() getpid()
-#endif
 
 using namespace std::chrono;
 
@@ -68,19 +66,25 @@ namespace {
 	// PASS/FAIL and exited by this point, something is wedged in a way
 	// the per-request client timeouts didn't catch either -- treat that
 	// as a failure too rather than hanging the build/CI forever.
-	constexpr int kHardWatchdogSeconds = 30;
+	constexpr int kHardWatchdogSeconds = 240;
 
-	// Per-HTTP-call socket timeout. Comfortably longer than any legitimate
-	// cache-only (non-full-mem) reseed should ever take, but far shorter
-	// than "hang forever".
-	constexpr int kClientTimeoutSeconds = 8;
+	// Per-HTTP-call socket timeout. The original 8 s bound could expire
+	// during concurrent cache builds under a sanitizer. This is a safety
+	// net only, with room for the /seed calls and the GET /info after them
+	// to time out in turn before the outer watchdog fires.
+	constexpr int kClientTimeoutSeconds = 60;
+
+	// How long the server may take to answer its first request: a safety
+	// net, as it answers at once.
+	constexpr int kServerUpSeconds = 60;
 
 	constexpr int kWorkerThreads = 3;
 	constexpr int kSeedSlots = 2;
 
-	bool waitForServerUp(const char* host, int port, milliseconds timeout) {
-		auto deadline = steady_clock::now() + timeout;
-		while (steady_clock::now() < deadline) {
+	// False once run() has returned (it could not bind the port).
+	bool waitForServerUp(const char* host, int port, const std::atomic<bool>& returned) {
+		auto deadline = steady_clock::now() + seconds(kServerUpSeconds);
+		while (steady_clock::now() < deadline && !returned.load()) {
 			httplib::Client cli(host, port, 1);
 			auto res = cli.Get("/info");
 			if (res && res->status == 200) {
@@ -115,18 +119,37 @@ int main() {
 	watchdog.detach();
 
 	const char* host = "127.0.0.1";
-	int port = 39500 + (int)(GETPID() % 500);
+	int port = -1;
 
 	// flags = 0 (RANDOMX_FLAG_DEFAULT): cache-only, no JIT, no full
 	// dataset -- keeps reinitSlot()/reinitDataset() cheap so this test is
 	// fast, while still exercising the exact production code path.
 	randomx::Service svc(kWorkerThreads, 0, kSeedSlots);
 
-	std::thread serverThread([&] {
-		svc.run(host, port);
-	});
-
-	if (!waitForServerUp(host, port, milliseconds(5000))) {
+	// The port may have been taken since the kernel chose it: then run()
+	// returns, and another one is tried. The server thread is never
+	// joined (the process ends with _Exit).
+	bool up = false;
+	for (int attempt = 0; attempt < 8 && !up; ++attempt) {
+		if (attempt > 0) {
+			std::cerr << "port " << port << " is taken; trying another" << std::endl;
+		}
+		port = testport::freePort();
+		if (port <= 0) {
+			continue;
+		}
+		auto returned = std::make_shared<std::atomic<bool>>(false);
+		int p = port;
+		std::thread([&svc, host, p, returned] {
+			svc.run(host, p);
+			returned->store(true);
+		}).detach();
+		up = waitForServerUp(host, port, *returned);
+		if (!up && !returned->load()) {
+			break;
+		}
+	}
+	if (!up) {
 		std::cerr << "FAIL: server never came up on " << host << ":" << port << std::endl;
 		std::_Exit(2);
 	}

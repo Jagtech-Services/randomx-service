@@ -60,6 +60,10 @@ namespace randomx {
 		return data_->server_.listen(hostname, port);
 	}
 
+	void Service::stop() {
+		data_->server_.stop();
+	}
+
 	Service::~Service() {
 
 	}
@@ -69,13 +73,17 @@ namespace randomx {
 		if (algorithm == AlgorithmRx2) {
 			flags |= RANDOMX_FLAG_V2;
 		}
-		auto* machine = randomx_create_vm((randomx_flags)flags, data_->slots_[0].cache, data_->slots_[0].dataset);
+		// A full-memory VM must not be given a cache. A light VM receives
+		// slot zero's cache, initialized for the empty seed at startup.
+		randomx_cache* cache = (flags & RANDOMX_FLAG_FULL_MEM) ? nullptr : data_->slots_[0].cache;
+		randomx_dataset* dataset = (flags & RANDOMX_FLAG_FULL_MEM) ? data_->slots_[0].dataset : nullptr;
+		auto* machine = randomx_create_vm((randomx_flags)flags, cache, dataset);
 		if (machine == nullptr && (flags & RANDOMX_FLAG_LARGE_PAGES)) {
 			// The scratchpad could not be placed in large pages (the pool
 			// is typically sized for the datasets only). Fall back to
 			// regular pages for this machine instead of refusing to start.
 			flags &= ~RANDOMX_FLAG_LARGE_PAGES;
-			machine = randomx_create_vm((randomx_flags)flags, data_->slots_[0].cache, data_->slots_[0].dataset);
+			machine = randomx_create_vm((randomx_flags)flags, cache, dataset);
 		}
 		if (machine == nullptr) {
 			throw std::runtime_error("randomx_create_vm failed");

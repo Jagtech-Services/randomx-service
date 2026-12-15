@@ -57,6 +57,7 @@ namespace randomx {
 		Service(size_t threads, int flags, size_t seedSlots = 0, int defaultAlgorithm = 0);
 		~Service();
 		bool run(const char* hostname, int port);
+		void stop();
 		// Creates a virtual machine for the given variant (0 = rx/0,
 		// 1 = rx/2). It is not bound to a usable seed until
 		// bindWorkerToSlot() points it at one.
