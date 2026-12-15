@@ -91,6 +91,12 @@ if(UNIX)
   add_test(NAME http_hardening COMMAND randomx-service-test-http_hardening)
   set_tests_properties(http_hardening PROPERTIES TIMEOUT 300)
 
+  add_executable(randomx-service-test-status_lines src/test_status_lines.cpp)
+  set_property(TARGET randomx-service-test-status_lines PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-status_lines PRIVATE randomx-service-core)
+  add_test(NAME status_lines COMMAND randomx-service-test-status_lines)
+  set_tests_properties(status_lines PROPERTIES TIMEOUT 300)
+
   add_executable(randomx-service-test-empty_seed src/test_empty_seed.cpp)
   set_property(TARGET randomx-service-test-empty_seed PROPERTY CXX_STANDARD 11)
   target_link_libraries(randomx-service-test-empty_seed PRIVATE randomx-service-core)
