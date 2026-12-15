@@ -178,6 +178,12 @@ if(UNIX)
   add_test(NAME seed_being_built COMMAND randomx-service-test-seed_being_built)
   set_tests_properties(seed_being_built PROPERTIES TIMEOUT 300)
 
+  add_executable(randomx-service-test-request_smuggling src/test_request_smuggling.cpp)
+  set_property(TARGET randomx-service-test-request_smuggling PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-request_smuggling PRIVATE randomx-service-core)
+  add_test(NAME request_smuggling COMMAND randomx-service-test-request_smuggling)
+  set_tests_properties(request_smuggling PROPERTIES TIMEOUT 300)
+
   add_executable(randomx-service-test-seed_waiters src/test_seed_waiters.cpp)
   set_property(TARGET randomx-service-test-seed_waiters PROPERTY CXX_STANDARD 11)
   target_link_libraries(randomx-service-test-seed_waiters PRIVATE randomx-service-core)
