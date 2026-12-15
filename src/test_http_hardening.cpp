@@ -174,6 +174,23 @@ namespace {
 		Response next = conn.read();
 		check(next.status == -1, "the request in the body is not served: status " + std::to_string(next.status));
 		expectAlive("Transfer-Encoding and Content-Length");
+		// HTTP/1.0 has no transfer codings: a chunked body there is framed
+		// faultily (RFC 9112 section 6.1), even if it is well formed.
+		{
+			const std::string input = kInput;
+			std::string request = "POST /hash HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+				"RandomX-Seed: " + toHex(kKeyA) + "\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk(input) + "0\r\n\r\n" +
+				smuggled;
+			RawConn conn10;
+			check(conn10.open(port, 10), "connect for HTTP/1.0 with Transfer-Encoding");
+			Response first = conn10.request(request);
+			check(first.status == 400, "HTTP/1.0 request with Transfer-Encoding: status " + std::to_string(first.status));
+			Response after = conn10.read();
+			check(after.status == -1, "a request after an HTTP/1.0 chunked body is not served: status " +
+				std::to_string(after.status));
+			check(conn10.peerClosed(2000), "the connection is closed after HTTP/1.0 with Transfer-Encoding");
+		}
+		expectAlive("HTTP/1.0 with Transfer-Encoding");
 	}
 
 	// Empty inputs are valid RandomX inputs. They used to reach memcpy with
@@ -208,6 +225,18 @@ namespace {
 		headers.push_back(std::make_pair(std::string("RandomX-Seed"), toHex(kKeyA)));
 		headers.push_back(std::make_pair(name, value));
 		return httpPost("/hash", kInput, kBin, headers, false);
+	}
+
+	// The status at once, and the connection is closed after it.
+	void expectClosedWith(const std::string& request, int want, const std::string& what) {
+		RawConn conn;
+		check(conn.open(port, 10), what + ": connect");
+		auto start = std::chrono::steady_clock::now();
+		Response res = conn.request(request);
+		long long ms = millisSince(start);
+		check(res.status == want && ms < kServiceDeadlineMs, what + ": status " + std::to_string(res.status) + " after " +
+			std::to_string(ms) + " ms, want " + std::to_string(want) + " at once");
+		check(closedAfter(conn, res, start), what + ": the connection is closed after the " + std::to_string(want));
 	}
 
 	void headerLimits() {
@@ -252,6 +281,42 @@ namespace {
 		expectStatus(httpGet("/" + std::string(100000, 'a'), false), 414, "URI of 100000 bytes");
 	}
 
+	// A hash request with extra header lines, as sent: its body is kInput.
+	std::string hashWithLines(const std::string& lines, const std::string& end = "\r\n") {
+		return "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n" + lines +
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nContent-Length: " + std::to_string(std::string(kInput).size()) +
+			"\r\n" + end + kInput;
+	}
+
+	// A body is hashed as it is sent, so one in a content coding is a 415.
+	// Only "Content-Encoding: gzip" in exactly that spelling used to be:
+	// with any other coding or spelling a client that compresses its
+	// bodies got a 200 with the hash of the compressed bytes.
+	void contentCodings() {
+		const char* const refused[] = { "Content-Encoding: gzip\r\n", "Content-Encoding: GZIP\r\n", "Content-Encoding: x-gzip\r\n",
+			"Content-Encoding: deflate\r\n", "Content-Encoding: br\r\n", "Content-Encoding: zstd\r\n",
+			"Content-Encoding: gzip, identity\r\n", "Content-Encoding: identity,br\r\n",
+			"Content-Encoding: identity\r\nContent-Encoding: \tcompress \r\n", "content-encoding:gzip\r\n" };
+		for (const char* lines : refused) {
+			std::string what = std::string("hash with ") + lines;
+			for (size_t p = what.find("\r\n"); p != std::string::npos; p = what.find("\r\n")) {
+				what.replace(p, 2, p + 2 == what.size() ? "" : " and ");
+			}
+			expectClosedWith(hashWithLines(lines), 415, what);
+		}
+		// "identity" is no coding, and neither is an empty list.
+		const char* const accepted[] = { "Content-Encoding: identity\r\n", "Content-Encoding: Identity\r\n",
+			"Content-Encoding: identity , IDENTITY\r\n", "Content-Encoding:\r\n", "Content-Encoding: ,\r\n" };
+		RawConn conn;
+		check(conn.open(port, 30), "connect for bodies without a coding");
+		for (const char* lines : accepted) {
+			Response res = conn.request(hashWithLines(lines));
+			check(res.status == 200 && res.body == kHashA, std::string("hash with ") + std::string(lines, strlen(lines) - 2) +
+				": status " + std::to_string(res.status));
+		}
+		expectAlive("content codings");
+	}
+
 }
 
 int main() {
@@ -270,6 +335,7 @@ int main() {
 	ambiguousFraming();
 	emptyInputs();
 	headerLimits();
+	contentCodings();
 
 	server.stop();
 	if (failures() != 0) {
