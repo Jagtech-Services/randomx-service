@@ -415,6 +415,73 @@ namespace {
 		expectAlive("content codings");
 	}
 
+	// RFC 9112 section 2.2: a server should skip an empty line (CRLF) before
+	// a request line, which some clients send after a POST body. Up to four
+	// are skipped; they used to make the request line a 400.
+	void emptyLinesBeforeRequest() {
+		{
+			Response res = oneShot(port, "\r\nGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 30);
+			check(res.status == 200, "GET /info after an empty line: status " + std::to_string(res.status));
+		}
+		{
+			RawConn conn;
+			check(conn.open(port, 30), "connect for a hash with an extra CRLF");
+			Response first = conn.request(hashRequest(kKeyA) + "\r\n");
+			check(first.status == 200 && first.body == kHashA, "hash followed by an extra CRLF: status " +
+				std::to_string(first.status));
+			Response second = conn.request(hashRequest(kKeyA));
+			check(second.status == 200 && second.body == kHashA, "the next hash on that connection: status " +
+				std::to_string(second.status));
+		}
+		{
+			Response res = oneShot(port, "\r\n\r\n\r\n\r\nGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 30);
+			check(res.status == 200, "GET /info after four empty lines: status " + std::to_string(res.status));
+		}
+		expectRefusedLine("\r\n\r\n\r\n\r\n\r\nGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "five empty lines before a request");
+		expectRefusedLine("\nGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "a bare LF before a request");
+		expectAlive("empty lines before a request");
+	}
+
+	// The Connection header is a list of case-insensitive tokens (RFC 9110
+	// section 7.6.1). Only "close" and "Keep-Alive" written exactly so used
+	// to count.
+	void connectionTokens() {
+		const std::string head = "GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+		const char* const closing[] = { "Connection: Close\r\n", "Connection: TE, close\r\n",
+			"Connection: keep-alive\r\nConnection: CLOSE\r\n" };
+		for (const char* header : closing) {
+			std::string what = std::string("GET /info with ") + header;
+			for (size_t p = what.find("\r\n"); p != std::string::npos; p = what.find("\r\n")) {
+				what.replace(p, 2, p + 2 == what.size() ? "" : " and ");
+			}
+			RawConn conn;
+			check(conn.open(port, 10), what + ": connect");
+			auto sent = std::chrono::steady_clock::now();
+			Response res = conn.request(head + header + "\r\n");
+			check(res.status == 200 && res.headers.find("Connection: close\r\n") != std::string::npos,
+				what + ": status " + std::to_string(res.status) + ", want 200 with Connection: close");
+			check(closedAfter(conn, res, sent), what + ": the connection is closed after the response");
+		}
+		// HTTP/1.0 keeps the connection only when asked to, in any case.
+		{
+			RawConn conn;
+			check(conn.open(port, 10), "connect for HTTP/1.0 with keep-alive");
+			Response first = conn.request("GET /info HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+			check(first.status == 200, "HTTP/1.0 GET /info with keep-alive: status " + std::to_string(first.status));
+			Response second = conn.request("GET /info HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+			check(second.status == 200, "a second HTTP/1.0 GET /info on that connection: status " +
+				std::to_string(second.status));
+		}
+		{
+			RawConn conn;
+			check(conn.open(port, 10), "connect for HTTP/1.0 without keep-alive");
+			auto sent = std::chrono::steady_clock::now();
+			Response res = conn.request("GET /info HTTP/1.0\r\n\r\n");
+			check(res.status == 200, "HTTP/1.0 GET /info: status " + std::to_string(res.status));
+			check(closedAfter(conn, res, sent), "the connection is closed after an HTTP/1.0 response");
+		}
+	}
+
 }
 
 int main() {
@@ -436,6 +503,8 @@ int main() {
 	headLimit();
 	malformedHeaderLines();
 	contentCodings();
+	emptyLinesBeforeRequest();
+	connectionTokens();
 
 	server.stop();
 	if (failures() != 0) {
