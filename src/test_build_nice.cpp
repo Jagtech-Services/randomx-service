@@ -26,17 +26,16 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-// Seed builds run at a lower priority than hashing: on Linux the builder
-// thread, and in full-memory mode the threads that initialize a dataset,
-// get a nice value 10 higher than the rest of the service by default
-// (-build-nice), so that under full hashing load a build takes the CPU time
-// that hashing leaves. Checked here through /proc/self/task/<tid>/stat:
-// the builder's nice value while it builds, with the default, with 3 and
-// with 0, and that no other thread of the process changes. In light mode
+// On Linux the builder and dataset initialization threads use the same
+// nice value as hashing by default. -build-nice can lower their priority
+// to favor hashes for resident seeds. Checked here through
+// /proc/self/task/<tid>/stat: the builder's nice value with the default,
+// with 10, 3 and 0, and that no other thread's priority changes. In light mode
 // there are no dataset threads; those inherit the builder's value, and set
 // it themselves too.
 
 #include "test_support.h"
+#include "utility.h"
 
 #include <climits>
 #include <fstream>
@@ -53,6 +52,34 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 using namespace testsupport;
+
+namespace {
+
+	void optionParser() {
+		char program[] = "randomx-service";
+		char option[] = "-build-nice";
+		char zero[] = "0";
+		char ten[] = "10";
+		char bad[] = "20";
+		char* missing[] = { program, option };
+		char* defaulted[] = { program };
+		char* valueZero[] = { program, option, zero };
+		char* valueTen[] = { program, option, ten };
+		char* invalid[] = { program, option, bad };
+		int value = -1;
+		check(readRangedIntOption(option, 1, defaulted, value, 0, 0, 19) && value == 0,
+			"an absent -build-nice uses the default 0");
+		check(!readRangedIntOption(option, 2, missing, value, 0, 0, 19),
+			"-build-nice without a value is rejected");
+		check(readRangedIntOption(option, 3, valueZero, value, 0, 0, 19) && value == 0,
+			"-build-nice 0 is accepted");
+		check(readRangedIntOption(option, 3, valueTen, value, 0, 0, 19) && value == 10,
+			"-build-nice 10 is accepted");
+		check(!readRangedIntOption(option, 3, invalid, value, 0, 0, 19),
+			"-build-nice 20 is rejected");
+	}
+
+}
 
 #if defined(__linux__)
 namespace {
@@ -149,6 +176,7 @@ namespace {
 #endif
 
 int main() {
+	optionParser();
 #if defined(__linux__)
 	startWatchdog(120, "build_nice");
 	int base = niceOf(currentTid());
@@ -158,6 +186,7 @@ int main() {
 	check(randomx::Service::getDefaultBuildNice() == 0, "the default build nice is 0");
 
 	expectBuild("default", false, randomx::Service::getDefaultBuildNice(), base);
+	expectBuild("-build-nice 10", true, 10, base);
 	expectBuild("-build-nice 3", true, 3, base);
 	expectBuild("-build-nice 0", true, 0, base);
 
@@ -167,7 +196,11 @@ int main() {
 	}
 	std::cout << "PASS" << std::endl;
 #else
-	std::cout << "PASS (nothing to check: build nice is Linux only)" << std::endl;
+	if (failures() != 0) {
+		std::cerr << "FAIL: " << failures() << " check(s) failed" << std::endl;
+		return 1;
+	}
+	std::cout << "PASS (option parser; thread priority is Linux only)" << std::endl;
 #endif
 	return 0;
 }
