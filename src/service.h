@@ -60,6 +60,10 @@ namespace randomx {
 		void stop();
 		// Test fixture override; set before run(). The default is five seconds.
 		void setKeepAliveTimeout(int seconds);
+		// accept() calls that failed for lack of file descriptors or memory
+		// since the service last accepted a connection: 0 while it accepts.
+		// For tests and diagnostics.
+		unsigned long acceptFailures() const;
 		// Creates a virtual machine for the given variant (0 = rx/0,
 		// 1 = rx/2). It is not bound to a usable seed until
 		// bindWorkerToSlot() points it at one.
