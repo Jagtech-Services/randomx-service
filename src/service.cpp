@@ -69,14 +69,6 @@ namespace randomx {
 		data_->server_.stop();
 	}
 
-	void Service::setKeepAliveTimeout(int seconds) {
-		data_->server_.set_keep_alive_timeout(seconds);
-	}
-
-	unsigned long Service::acceptFailures() const {
-		return data_->server_.accept_failures();
-	}
-
 	Service::~Service() {
 		// Answer what is still waiting while the server object still
 		// exists: /seed requests waiting for a build (with an error), then
@@ -174,14 +166,35 @@ namespace randomx {
 	void Service::setBuildHook(std::function<void(size_t, const std::string&)> hook) {
 		data_->slots_.setBuildHook(hook);
 	}
+
+	void Service::setBuildNice(int nice) {
+		data_->slots_.setBuildNice(nice);
+	}
+
 	void Service::setHashHook(std::function<void()> hook) {
 		std::lock_guard<std::mutex> lock(data_->hashHookMutex_);
 		data_->hashHook_ = hook;
 		data_->hashHookSet_ = static_cast<bool>(hook);
 	}
 
+	void Service::setKeepAliveTimeout(int seconds) {
+		data_->server_.set_keep_alive_timeout(seconds);
+	}
+
 	size_t Service::waitingSeedRequests() const {
 		return data_->slots_.waiting();
+	}
+
+	unsigned long Service::acceptFailures() const {
+		return data_->server_.accept_failures();
+	}
+
+	int Service::getDefaultBuildNice() {
+		return SeedSlots::defaultBuildNice();
+	}
+
+	bool Service::buildNiceSupported() {
+		return SeedSlots::buildNiceSupported();
 	}
 
 	bool Service::allowCors(const char* method, const httplib::Request& req, httplib::Response& res) {

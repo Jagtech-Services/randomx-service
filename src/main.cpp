@@ -41,6 +41,7 @@ void printUsage(const char* exe) {
 		<< "  -flags <number>    Use specific RandomX flags (default: auto)" << std::endl
 		<< "  -seeds <number>    Number of concurrently-held seed/cache/dataset slots (default: 3)" << std::endl
 		<< "  -algo <string>     Algorithm for requests that do not name one: rx/0 or rx/2 (default: rx/0)" << std::endl
+		<< "  -build-nice <n>    Build seeds at a lower priority than hashing: nice +n, 0 to 19 (default: 0; Linux only)" << std::endl
 		<< "  -origin <string>   Allow cross-origin requests from a specific web page" << std::endl
 		<< "  -log               Log all HTTP requests to stdout" << std::endl
 		<< "  -help              Display this message" << std::endl;
@@ -48,7 +49,7 @@ void printUsage(const char* exe) {
 
 int main(int argc, char** argv) {
 	std::string host, origin, algo;
-	int port, threads, flags, seeds;
+	int port, threads, flags, seeds, buildNice;
 	bool help, log;
 
 	readStringOption("-host", argc, argv, host, "localhost");
@@ -57,6 +58,7 @@ int main(int argc, char** argv) {
 	readIntOption("-flags", argc, argv, flags, randomx::Service::getAutoFlags());
 	readIntOption("-seeds", argc, argv, seeds, (int)randomx::Service::getDefaultSeedSlots());
 	readStringOption("-algo", argc, argv, algo, "rx/0");
+	bool buildNiceValid = readRangedIntOption("-build-nice", argc, argv, buildNice, randomx::Service::getDefaultBuildNice(), 0, 19);
 	readStringOption("-origin", argc, argv, origin, "");
 	readOption("-log", argc, argv, log);
 	readOption("-help", argc, argv, help);
@@ -71,6 +73,11 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
+	if (!buildNiceValid) {
+		std::cout << "ERROR: -build-nice must be a whole number from 0 to 19" << std::endl;
+		return 1;
+	}
+
 	int algorithm = randomx::Service::parseAlgorithm(algo);
 	if (algorithm < 0) {
 		std::cout << "ERROR: -algo must be rx/0 or rx/2" << std::endl;
@@ -80,9 +87,18 @@ int main(int argc, char** argv) {
 	try {
 		std::cout << "Initializing service..." << std::endl;
 		randomx::Service svc(threads, flags, (size_t)seeds, algorithm);
+		svc.setBuildNice(buildNice);
 		std::cout << "Build: " << randomx::Service::buildId() << ", RandomX " << randomx::Service::randomxVersion() << std::endl;
 		std::cout << "Threads: " << threads << ", Flags: " << svc.getFlags() << ", Seed slots: " << seeds
 			<< ", Default algorithm: " << randomx::Service::algorithmName(algorithm) << std::endl;
+		std::cout << "Build nice: " << buildNice;
+		if (buildNice == 0) {
+			std::cout << " (builds run at the priority of hashing)";
+		}
+		else if (!randomx::Service::buildNiceSupported()) {
+			std::cout << " (no effect on this system: builds run at the priority of hashing)";
+		}
+		std::cout << std::endl;
 		if (!origin.empty()) {
 			std::cout << "Setting origin to " << origin << std::endl;
 			svc.setOrigin(origin);
