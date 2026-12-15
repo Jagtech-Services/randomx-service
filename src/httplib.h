@@ -1164,6 +1164,10 @@ inline const char *find_content_type(const std::string &path) {
   return nullptr;
 }
 
+// The reason phrase of each status the server may send, as RFC 9110 names
+// it (413 and 422 keep their older names, which the API docs use). Any
+// other status is sent without one, which RFC 9112 allows, rather than with
+// a wrong one: a 411 used to go out as "411 Internal Server Error".
 inline const char *status_message(int status) {
   switch (status) {
   case 200: return "OK";
@@ -1178,16 +1182,19 @@ inline const char *status_message(int status) {
   case 401: return "Unauthorized";
   case 403: return "Forbidden";
   case 404: return "Not Found";
+  case 405: return "Method Not Allowed";
   case 409: return "Conflict";
+  case 411: return "Length Required";
   case 413: return "Payload Too Large";
-  case 414: return "Request-URI Too Long";
+  case 414: return "URI Too Long";
   case 415: return "Unsupported Media Type";
   case 416: return "Range Not Satisfiable";
   case 422: return "Unprocessable Entity";
   case 423: return "Locked";
-
-  default:
+  case 431: return "Request Header Fields Too Large";
   case 500: return "Internal Server Error";
+  case 503: return "Service Unavailable";
+  default: return "";
   }
 }
 
