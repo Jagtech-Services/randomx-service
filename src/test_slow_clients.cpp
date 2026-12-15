@@ -26,12 +26,30 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-// A partial request parks its connection instead of holding an I/O thread.
-// The status and hash probes finish while all slow connections remain open.
+// Clients that send a request slowly, or never finish it, or do not read
+// their responses, cannot hold the server's I/O threads. There are only
+// four of those (CPPHTTPLIB_IO_THREAD_COUNT); each used to wait up to 5 s on
+// such a client, so four of them stalled every other request, /info
+// included, and the writing of hashes already computed. A request is now
+// read from whatever has arrived, and a connection that waits for more of
+// its request, or for room to send a response, is parked in the poller
+// with its deadline instead.
+//
+// Nothing here depends on how fast the machine is. That other requests do
+// not wait for the slow clients is checked by order, not by time: they are
+// answered while the server still holds every slow client, which it lets go
+// only at the client's 5 s deadline (an I/O thread that waited for a slow
+// client gave it up only then). The test waits for what it can observe:
+// the server's ends of the connections (they live in this process), their
+// TCP state and queues, and a hash worker held by the hash hook. A deadline
+// is checked to be met not before it is due, and not more than
+// kDeadlineSlackMs after.
 
 #include "test_support.h"
 
+#include <condition_variable>
 #include <fcntl.h>
+#include <mutex>
 #include <poll.h>
 #include <sys/ioctl.h>
 #ifdef __linux__
@@ -40,6 +58,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace testsupport;
@@ -47,12 +66,59 @@ using namespace testsupport;
 namespace {
 
 	int port = 0;
+
+	// The server's deadlines: for the rest of a request after its first
+	// byte, for a response to be taken, and for the next request on an
+	// idle connection.
 	const long long kDeadlineMs = 5000;
+	// How late a deadline may be met: far above any delay in scheduling the
+	// server's polling thread.
 	const long long kDeadlineSlackMs = 15000;
 
+	// Holds the hash workers while the gate is closed.
+	class WorkerGate {
+	public:
+		WorkerGate() : open_(true), entered_(0) {}
+		void hook() {
+			std::unique_lock<std::mutex> lock(mutex_);
+			++entered_;
+			cond_.notify_all();
+			cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return open_; });
+		}
+		int entered() {
+			std::lock_guard<std::mutex> lock(mutex_);
+			return entered_;
+		}
+		bool waitEntered(int count) {
+			std::unique_lock<std::mutex> lock(mutex_);
+			return cond_.wait_for(lock, std::chrono::milliseconds(kSafetyNetMs), [&] { return entered_ >= count; });
+		}
+		void close() {
+			std::lock_guard<std::mutex> lock(mutex_);
+			open_ = false;
+		}
+		void open() {
+			std::lock_guard<std::mutex> lock(mutex_);
+			open_ = true;
+			cond_.notify_all();
+		}
+	private:
+		std::mutex mutex_;
+		std::condition_variable cond_;
+		bool open_;
+		int entered_;
+	};
+
+	WorkerGate gate;
+
+	// A connection that sends something and then holds it. rcvbuf > 0
+	// shrinks its receive buffer, so the server soon runs out of room to
+	// send to it.
 	int openRaw(int rcvbuf = 0) {
 		int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-		if (fd < 0) { return -1; }
+		if (fd < 0) {
+			return -1;
+		}
 		if (rcvbuf > 0) {
 			setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 		}
@@ -75,16 +141,19 @@ namespace {
 		size_t off = 0;
 		while (off < data.size()) {
 			ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
-			if (n <= 0) { break; }
+			if (n <= 0) {
+				break;
+			}
 			off += (size_t)n;
 		}
 		return off;
 	}
 
+	// The server's end of the connection of client fd, once it has
+	// accepted it.
 	int waitServerEnd(int fd, const std::string& what) {
 		int end = -1;
-		check(waitUntil([&] { end = serverEndOf(fd); return end >= 0; }, 15000),
-			what + ": server end was not accepted");
+		check(waitUntil([&] { end = serverEndOf(fd); return end >= 0; }), what + ": the server's end of the connection was not found");
 		return end;
 	}
 
@@ -97,14 +166,11 @@ namespace {
 	}
 #endif
 
+	// Until everything client sent has reached the server's end
+	// (acknowledged) and the server has read it from there.
 	bool waitRead(int client, int serverEnd) {
 #ifdef __linux__
-		return waitUntil([&] {
-			int outgoing = -1;
-			int incoming = -1;
-			return ioctl(client, SIOCOUTQ, &outgoing) == 0 && outgoing == 0 &&
-				ioctl(serverEnd, SIOCINQ, &incoming) == 0 && incoming == 0;
-		}, 15000);
+		return waitUntil([&] { return queued(client, SIOCOUTQ) == 0 && queued(serverEnd, SIOCINQ) == 0; });
 #else
 		(void)client;
 		(void)serverEnd;
@@ -114,17 +180,19 @@ namespace {
 
 	enum class WaitFor { Close, Reset };
 
-	// A stalled reader must not drain its receive buffer: doing so would
-	// let the server finish the response and close normally.
+	// Watch all connections together so an early close cannot hide behind
+	// a later one. A stalled reader must never drain its receive buffer:
+	// doing so would let the server finish writing and close normally.
+	// -1 means the deadline passed, -2 a hangup without the expected reset.
 	std::vector<long long> closeTimes(const std::vector<int>& fds,
-		const std::vector<std::chrono::steady_clock::time_point>& starts,
-		WaitFor want = WaitFor::Close) {
-		std::vector<long long> closed(fds.size(), -1);
+		const std::vector<std::chrono::steady_clock::time_point>& starts, WaitFor want) {
+		const long long limitMs = kDeadlineMs + kDeadlineSlackMs;
+		std::vector<long long> closedAt(fds.size(), -1);
 		for (;;) {
 			std::vector<pollfd> watched;
 			std::vector<size_t> index;
 			for (size_t i = 0; i < fds.size(); ++i) {
-				if (closed[i] == -1 && millisSince(starts[i]) < kDeadlineMs + kDeadlineSlackMs) {
+				if (closedAt[i] == -1 && millisSince(starts[i]) < limitMs) {
 					pollfd p;
 					p.fd = fds[i];
 					p.events = want == WaitFor::Reset ? 0 : POLLIN;
@@ -133,30 +201,39 @@ namespace {
 					index.push_back(i);
 				}
 			}
-			if (watched.empty()) { return closed; }
-			if (poll(watched.data(), watched.size(), 50) <= 0) { continue; }
-			for (size_t j = 0; j < watched.size(); ++j) {
-				if (watched[j].revents == 0) { continue; }
+			if (watched.empty()) {
+				return closedAt;
+			}
+			if (poll(watched.data(), watched.size(), 50) <= 0) {
+				continue;
+			}
+			for (size_t k = 0; k < watched.size(); ++k) {
+				if (watched[k].revents == 0) {
+					continue;
+				}
 				if (want == WaitFor::Reset) {
 					int err = 0;
 					socklen_t len = sizeof(err);
-					bool reset = getsockopt(watched[j].fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 &&
+					bool reset = getsockopt(watched[k].fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 &&
 						err == ECONNRESET;
-					closed[index[j]] = reset ? millisSince(starts[index[j]]) : -2;
+					closedAt[index[k]] = reset ? millisSince(starts[index[k]]) : -2;
 					continue;
 				}
 				char buf[4096];
-				ssize_t n = ::recv(watched[j].fd, buf, sizeof(buf), MSG_DONTWAIT);
+				ssize_t n = ::recv(watched[k].fd, buf, sizeof(buf), MSG_DONTWAIT);
 				if (n == 0 || (n < 0 && errno == ECONNRESET)) {
-					closed[index[j]] = millisSince(starts[index[j]]);
+					closedAt[index[k]] = millisSince(starts[index[k]]);
 				}
 			}
 		}
 	}
 
+	// How many of the connections in fds the server has closed or reset.
 	int closedByServer(const std::vector<int>& fds) {
 		int closed = 0;
-		for (int fd : fds) { closed += peerHasClosed(fd) ? 1 : 0; }
+		for (int fd : fds) {
+			closed += peerHasClosed(fd) ? 1 : 0;
+		}
 		return closed;
 	}
 
@@ -164,63 +241,93 @@ namespace {
 		return ms >= kDeadlineMs && ms < kDeadlineMs + kDeadlineSlackMs;
 	}
 
+	// A request trickled in small pieces is read across several turns and
+	// answered: each piece is sent once the server has read the one before.
 	void trickledRequests() {
 		RawConn conn;
 		check(conn.open(port, 30), "connect for a trickled request");
 		int serverEnd = waitServerEnd(conn.fd(), "trickled request");
 		std::string request = hashRequest(kKeyA) + hashRequest(kKeyA);
-		size_t step = request.size() / 12 + 1;
+		size_t pieces = 12;
+		size_t step = request.size() / pieces + 1;
 		for (size_t off = 0; off < request.size(); off += step) {
-			check(conn.send(request.substr(off, step)), "send a trickled piece");
-			check(serverEnd < 0 || waitRead(conn.fd(), serverEnd), "server read a trickled piece");
+			check(conn.send(request.substr(off, step)), "send a piece of a trickled request");
+			check(serverEnd < 0 || waitRead(conn.fd(), serverEnd), "the server did not read a piece of a trickled request");
 		}
 		Response first = conn.read();
 		Response second = conn.read();
-		check(first.status == 200 && first.body == kHashA, "first trickled hash");
-		check(second.status == 200 && second.body == kHashA, "second trickled hash");
+		check(first.status == 200 && first.body == kHashA, "first trickled request: status " + std::to_string(first.status));
+		check(second.status == 200 && second.body == kHashA, "second trickled request: status " + std::to_string(second.status));
 	}
 
 	void slowRequests() {
 		const std::string seedHex = toHex(kKeyA);
+		// A batch whose response is due while the slow clients wait: the
+		// hash workers are held until the slow clients are there.
+		gate.close();
+		int entered = gate.entered();
+		std::vector<std::pair<std::string, std::string>> seed;
+		seed.push_back(std::make_pair(std::string("RandomX-Seed"), seedHex));
+		RawConn batch;
+		check(batch.open(port, 60), "connect for a batch");
+		check(batch.send(httpPost("/batch", "6869 6869 6869 6869", "application/x.randomx.batch+hex", seed)), "send a batch of 4");
+		check(gate.waitEntered(entered + 1), "a hash worker took the batch");
+
+		// 16 clients that each send part of a request and then nothing.
 		const std::string head = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
 			"RandomX-Seed: " + seedHex + "\r\n";
 		const std::string partial[] = {
-			"G",
-			"POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\n",
-			head + "Content-Length: 1000\r\n\r\nx",
-			head + "Transfer-Encoding: chunked\r\n\r\n5\r\nab",
-			head + "Content-Length: 20000\r\n\r\n",
+			"G",                                                  // part of a request line
+			"POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\n",        // headers without their end
+			head + "Content-Length: 1000\r\n\r\nx",              // 1 of 1000 body bytes
+			head + "Transfer-Encoding: chunked\r\n\r\n5\r\nab",  // part of a chunk
+			head + "Content-Length: 20000\r\n\r\n",              // a body of the largest size, never sent
 		};
 		std::vector<int> slow;
-		std::vector<std::chrono::steady_clock::time_point> starts;
+		std::vector<std::chrono::steady_clock::time_point> slowStart;
 		for (int i = 0; i < 16; ++i) {
 			int fd = openRaw();
 			check(fd >= 0, "connect slow client " + std::to_string(i));
-			if (fd < 0) { continue; }
 			int serverEnd = waitServerEnd(fd, "slow client " + std::to_string(i));
-			const std::string& input = partial[i % 5];
-			starts.push_back(std::chrono::steady_clock::now());
-			check(::send(fd, input.data(), input.size(), MSG_NOSIGNAL) == (ssize_t)input.size(),
-				"send slow client " + std::to_string(i));
-			check(serverEnd < 0 || waitRead(fd, serverEnd), "server read slow client " + std::to_string(i));
+			const std::string& data = partial[i % 5];
+			// Before the server can have seen the first byte: its deadline
+			// is at least kDeadlineMs after this.
+			slowStart.push_back(std::chrono::steady_clock::now());
+			check(sendSome(fd, data) == data.size(), "send of slow client " + std::to_string(i));
+			check(serverEnd < 0 || waitRead(fd, serverEnd), "the server did not read slow client " + std::to_string(i));
 			slow.push_back(fd);
 		}
+		gate.open();
 
 		Response info = oneShot(port, httpGet("/info", false), 30);
-		int alreadyClosed = 0;
-		for (int fd : slow) { alreadyClosed += peerHasClosed(fd) ? 1 : 0; }
-		check(info.status == 200 && alreadyClosed == 0,
-			"GET /info answered while all slow clients remained open");
-		Response hash = oneShot(port, hashRequest(kKeyA), 30);
-		alreadyClosed = 0;
-		for (int fd : slow) { alreadyClosed += peerHasClosed(fd) ? 1 : 0; }
-		check(hash.status == 200 && hash.body == kHashA && alreadyClosed == 0,
-			"hash answered while all slow clients remained open");
+		int closed = closedByServer(slow);
+		std::cout << "GET /info with 16 slow clients: " << info.status << ", " << closed << " of them closed by then" << std::endl;
+		check(info.status == 200, "GET /info with 16 slow clients: status " + std::to_string(info.status));
+		check(closed == 0, "GET /info was answered only after the server let " + std::to_string(closed) + " slow clients go");
 
-		std::vector<long long> closed = closeTimes(slow, starts);
+		RawConn hashing;
+		check(hashing.open(port, 30), "connect for keep-alive hashes");
+		for (int i = 0; i < 5; ++i) {
+			Response hash = hashing.request(hashRequest(kKeyA));
+			check(hash.status == 200 && hash.body == kHashA, "keep-alive hash with slow clients: status " + std::to_string(hash.status));
+		}
+		Response batchRes = batch.read();
+		closed = closedByServer(slow);
+		std::cout << "5 keep-alive hashes and a batch of 4 with 16 slow clients: " << batchRes.status << ", " << closed
+			<< " of them closed by then" << std::endl;
+		check(batchRes.status == 200 && batchRes.body.size() == 4 * 65, "batch of 4: status " + std::to_string(batchRes.status));
+		check(closed == 0, "the hashes and the batch were answered only after the server let " + std::to_string(closed) +
+			" slow clients go");
+
+		// Each slow request is dropped at its deadline, 5 s after its first
+		// byte: not before, and not much later. All of them are watched at
+		// once, so that each close is timed on its own: one closed at once
+		// used to pass unseen behind the 5 s waited for the clients checked
+		// before it.
+		std::vector<long long> closedAt = closeTimes(slow, slowStart, WaitFor::Close);
 		for (size_t i = 0; i < slow.size(); ++i) {
-			check(closed[i] >= kDeadlineMs && closed[i] < kDeadlineMs + kDeadlineSlackMs,
-				"slow client " + std::to_string(i) + " closed at its deadline: " + std::to_string(closed[i]));
+			check(deadlineMet(closedAt[i]), "slow client " + std::to_string(i) + " closed by the server after " +
+				std::to_string(closedAt[i]) + " ms, want " + std::to_string(kDeadlineMs) + " or a little more (-1: not closed)");
 			::close(slow[i]);
 		}
 	}
@@ -459,18 +566,22 @@ namespace {
 int main() {
 	startWatchdog(280, "slow_clients");
 	Server server(2, lightFlags(), 2);
+	server.service().setHashHook([] { gate.hook(); });
 	if (!server.start()) {
 		std::cerr << "FAIL: server never came up" << std::endl;
 		return 2;
 	}
 	port = server.port();
 	check(oneShot(port, seedRequest(kKeyA)).status == 204, "POST /seed A");
+
 	trickledRequests();
 	slowRequests();
 	stalledReaders();
 	unreadResponses();
 	idleClose();
+
 	check(oneShot(port, httpGet("/info", false), 30).status == 200, "GET /info at the end");
+	gate.open();
 	server.stop();
 	if (failures() != 0) {
 		std::cerr << "FAIL: " << failures() << " check(s) failed" << std::endl;
