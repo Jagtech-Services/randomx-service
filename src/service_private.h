@@ -82,9 +82,8 @@ namespace randomx {
 		// (main.cpp's -seeds flag) doesn't specify one explicitly.
 		static const size_t DefaultSeedSlots = 3;
 
-		ServicePrivate(Service& svc, int threads, int flags, size_t seedSlots = DefaultSeedSlots, int defaultAlgorithm = AlgorithmRx0)
+		ServicePrivate(int threads, int flags, size_t seedSlots = DefaultSeedSlots, int defaultAlgorithm = AlgorithmRx0)
 			:
-			server_([&svc, threads] { return new ThreadPool(svc, threads); }),
 			threads_(threads),
 			initialized_(false),
 			hashes_(0),
@@ -208,7 +207,8 @@ namespace randomx {
 		}
 
 		std::vector<SeedSlot> slots_;
-		httplib::Server<ServiceWorker> server_;
+		httplib::Server server_;
+		std::unique_ptr<ThreadPool> pool_;
 		randomx_flags flags_;
 		size_t threads_;
 		std::string origin_;

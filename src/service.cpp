@@ -64,8 +64,14 @@ namespace randomx {
 		data_->server_.stop();
 	}
 
-	Service::~Service() {
+	void Service::setKeepAliveTimeout(int seconds) {
+		data_->server_.set_keep_alive_timeout(seconds);
+	}
 
+	Service::~Service() {
+		if (data_->pool_) {
+			data_->pool_->shutdown();
+		}
 	}
 
 	randomx_vm* Service::createMachine(int algorithm) const {
@@ -395,8 +401,8 @@ namespace randomx {
 	}
 
 	void Service::enableLog() {
-		data_->server_.set_logger([](ServiceWorker& w, const httplib::Request& req, const httplib::Response& res) {
-			std::cout << "W" << w.id_ << " " << req.remote_addr << " \"" << req.method << " " << req.path << "\"" << " " << res.status << " " << res.body.size() << " ";
+		data_->server_.set_logger([](const httplib::Request& req, const httplib::Response& res) {
+			std::cout << req.remote_addr << " \"" << req.method << " " << req.path << "\"" << " " << res.status << " " << res.body.size() << " ";
 			if (req.has_header(HEADER_REFERER)) {
 				std::cout << "\"" << req.get_header_value(HEADER_REFERER) << "\"";
 			}
@@ -456,10 +462,30 @@ namespace randomx {
 	}
 
 	Service::Service(size_t threads, int flags, size_t seedSlots, int defaultAlgorithm) :
-		data_(new ServicePrivate(*this, threads, flags, seedSlots == 0 ? ServicePrivate::DefaultSeedSlots : seedSlots,
+		data_(new ServicePrivate(threads, flags, seedSlots == 0 ? ServicePrivate::DefaultSeedSlots : seedSlots,
 			defaultAlgorithm == AlgorithmRx2 ? AlgorithmRx2 : AlgorithmRx0))
 	{
-		auto options = [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
+		// A deferred response keeps its request and response alive while a
+		// hash worker runs the existing seed or hash handler. The I/O thread
+		// returns immediately and can serve another connection.
+		auto onWorker = [this](const httplib::Request& req, httplib::Response& res,
+			std::function<void(ServiceWorker&, const httplib::Request&, httplib::Response&)> work) {
+			const httplib::Request* request = &req;
+			httplib::Response* response = &res;
+			std::function<void()> done = res.defer();
+			data_->pool_->enqueue([request, response, done, work](ServiceWorker& worker) {
+				try {
+					work(worker, *request, *response);
+				}
+				catch (...) {
+					response->status = 500;
+				}
+				done();
+			});
+		};
+		data_->pool_.reset(new ThreadPool(*this, data_->threads_));
+
+		auto options = [this](const httplib::Request& req, httplib::Response& res) {
 			if (!allowCors("POST", req, res)) {
 				res.status = 403;
 			}
@@ -469,7 +495,7 @@ namespace randomx {
 		};
 
 		data_->server_
-			.Get("/info", [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
+			.Get("/info", [this](const httplib::Request& req, httplib::Response& res) {
 				allowCors("GET", req, res);
 				std::stringstream info;
 				info << "{\n";
@@ -521,75 +547,81 @@ namespace randomx {
 				info << "}\n";
 				res.set_content(info.str(), "application/json");
 			})
-			.Post("/seed", [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
-				allowCors("POST", req, res);
-				std::vector<char> body;
-				if (!readRequestBody(req, res, body)) {
-					return;
-				}
-				if (body.size() > 60) {
-					res.status = 413;
-					return;
-				}
-				w.pool_.reseed(w, body.data(), body.size());
-				res.status = 204;
+			.Post("/seed", [this, onWorker](const httplib::Request& req, httplib::Response& res) {
+				onWorker(req, res, [this](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
+					allowCors("POST", req, res);
+					std::vector<char> body;
+					if (!readRequestBody(req, res, body)) {
+						return;
+					}
+					if (body.size() > 60) {
+						res.status = 413;
+						return;
+					}
+					w.pool_.reseed(w, body.data(), body.size());
+					res.status = 204;
+				});
 			})
-			.Post("/hash", [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
-				allowCors("POST", req, res);
-				if (!data_->initialized_) {
-					res.status = 403;
-					return;
-				}
-				std::vector<char> body;
-				if (!readRequestBody(req, res, body)) {
-					return;
-				}
-				int algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
-				if (algorithm < 0) {
-					return;
-				}
-				uint64_t generation = 0;
-				int slot = resolveSlotForRequest(req, generation);
-				if (slot < 0) {
-					res.status = 422;
-					return;
-				}
-				randomx_vm* vm = bindWorkerToSlot(w, algorithm, slot, generation);
-				RandomxHash hash;
-				randomx_calculate_hash(vm, body.data(), body.size(), hash.data());
-				data_->hashes_.fetch_add(1);
-				outputBody(req, res, hash);
+			.Post("/hash", [this, onWorker](const httplib::Request& req, httplib::Response& res) {
+				onWorker(req, res, [this](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
+					allowCors("POST", req, res);
+					if (!data_->initialized_) {
+						res.status = 403;
+						return;
+					}
+					std::vector<char> body;
+					if (!readRequestBody(req, res, body)) {
+						return;
+					}
+					int algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
+					if (algorithm < 0) {
+						return;
+					}
+					uint64_t generation = 0;
+					int slot = resolveSlotForRequest(req, generation);
+					if (slot < 0) {
+						res.status = 422;
+						return;
+					}
+					randomx_vm* vm = bindWorkerToSlot(w, algorithm, slot, generation);
+					RandomxHash hash;
+					randomx_calculate_hash(vm, body.data(), body.size(), hash.data());
+					data_->hashes_.fetch_add(1);
+					outputBody(req, res, hash);
+				});
 			})
-			.Post("/batch", [&](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
-				allowCors("POST", req, res);
-				if (!data_->initialized_) {
-					res.status = 403;
-					return;
-				}
-				std::vector<std::vector<char>> batch;
-				if (!readRequestBatch(req, res, batch)) {
-					return;
-				}
-				int algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
-				if (algorithm < 0) {
-					return;
-				}
-				uint64_t generation = 0;
-				int slot = resolveSlotForRequest(req, generation);
-				if (slot < 0) {
-					res.status = 422;
-					return;
-				}
-				randomx_vm* vm = bindWorkerToSlot(w, algorithm, slot, generation);
-				std::vector<RandomxHash> hashes;
-				hashes.resize(batch.size());
-				randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
-				for (size_t i = 1; i < batch.size(); ++i) {
-					randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
-				}
-				randomx_calculate_hash_last(vm, hashes.back().data());
-				data_->hashes_.fetch_add(hashes.size());
-				outputBody(req, res, hashes);
+			.Post("/batch", [this, onWorker](const httplib::Request& req, httplib::Response& res) {
+				onWorker(req, res, [this](ServiceWorker& w, const httplib::Request& req, httplib::Response& res) {
+					allowCors("POST", req, res);
+					if (!data_->initialized_) {
+						res.status = 403;
+						return;
+					}
+					std::vector<std::vector<char>> batch;
+					if (!readRequestBatch(req, res, batch)) {
+						return;
+					}
+					int algorithm = resolveAlgorithm(req, res, data_->defaultAlgorithm_);
+					if (algorithm < 0) {
+						return;
+					}
+					uint64_t generation = 0;
+					int slot = resolveSlotForRequest(req, generation);
+					if (slot < 0) {
+						res.status = 422;
+						return;
+					}
+					randomx_vm* vm = bindWorkerToSlot(w, algorithm, slot, generation);
+					std::vector<RandomxHash> hashes;
+					hashes.resize(batch.size());
+					randomx_calculate_hash_first(vm, batch[0].data(), batch[0].size());
+					for (size_t i = 1; i < batch.size(); ++i) {
+						randomx_calculate_hash_next(vm, batch[i].data(), batch[i].size(), hashes[i - 1].data());
+					}
+					randomx_calculate_hash_last(vm, hashes.back().data());
+					data_->hashes_.fetch_add(hashes.size());
+					outputBody(req, res, hashes);
+				});
 			})
 			.Options("/seed", options)
 			.Options("/hash", options)

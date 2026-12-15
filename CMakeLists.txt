@@ -85,11 +85,29 @@ add_test(NAME algorithm_reference_vectors COMMAND randomx-service-algorithms-tes
 set_tests_properties(algorithm_reference_vectors PROPERTIES TIMEOUT 300)
 
 if(UNIX)
+  add_executable(randomx-service-test-many_connections src/test_many_connections.cpp)
+  set_property(TARGET randomx-service-test-many_connections PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-many_connections PRIVATE randomx-service-core)
+  add_test(NAME many_connections COMMAND randomx-service-test-many_connections)
+  set_tests_properties(many_connections PROPERTIES TIMEOUT 300)
+
   add_executable(randomx-service-test-http_hardening src/test_http_hardening.cpp)
   set_property(TARGET randomx-service-test-http_hardening PROPERTY CXX_STANDARD 11)
   target_link_libraries(randomx-service-test-http_hardening PRIVATE randomx-service-core)
   add_test(NAME http_hardening COMMAND randomx-service-test-http_hardening)
   set_tests_properties(http_hardening PROPERTIES TIMEOUT 300)
+
+  add_executable(randomx-service-test-slow_clients src/test_slow_clients.cpp)
+  set_property(TARGET randomx-service-test-slow_clients PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-slow_clients PRIVATE randomx-service-core)
+  add_test(NAME slow_clients COMMAND randomx-service-test-slow_clients)
+  set_tests_properties(slow_clients PROPERTIES TIMEOUT 300)
+
+  add_executable(randomx-service-test-oversized_bodies src/test_oversized_bodies.cpp)
+  set_property(TARGET randomx-service-test-oversized_bodies PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-oversized_bodies PRIVATE randomx-service-core)
+  add_test(NAME oversized_bodies COMMAND randomx-service-test-oversized_bodies)
+  set_tests_properties(oversized_bodies PROPERTIES TIMEOUT 300)
 
   add_executable(randomx-service-test-status_lines src/test_status_lines.cpp)
   set_property(TARGET randomx-service-test-status_lines PROPERTY CXX_STANDARD 11)

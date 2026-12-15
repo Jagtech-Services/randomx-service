@@ -80,7 +80,114 @@ namespace testsupport {
 			std::cerr << "FAIL: " << what << std::endl;
 		}
 	}
+
+	inline long long millisSince(std::chrono::steady_clock::time_point start) {
+		return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - start).count();
+	}
+
 	const long long kSafetyNetMs = 60000;
+	const long long kServiceDeadlineMs = 5000;
+
+	template <typename Done>
+	bool waitUntil(Done done, long long limitMs = kSafetyNetMs) {
+		auto start = std::chrono::steady_clock::now();
+		while (!done()) {
+			if (millisSince(start) >= limitMs) {
+				return done();
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		return true;
+	}
+
+	// Enumerate this process's open descriptors. The service under test runs
+	// in this process, so its accepted sockets are observable here.
+	inline std::vector<int> openFds() {
+		std::vector<int> fds;
+		DIR* dir = opendir("/proc/self/fd");
+		if (dir == nullptr && errno == ENOENT) {
+			dir = opendir("/dev/fd");
+		}
+		if (dir == nullptr) {
+			check(false, "cannot enumerate open descriptors: " + std::string(strerror(errno)));
+			return fds;
+		}
+		int own = dirfd(dir);
+		while (dirent* entry = readdir(dir)) {
+			char* end = nullptr;
+			long fd = strtol(entry->d_name, &end, 10);
+			if (end != entry->d_name && *end == '\0' && fd != own) {
+				fds.push_back((int)fd);
+			}
+		}
+		closedir(dir);
+		return fds;
+	}
+
+	// Count the service's sockets on this local port except the listener.
+	// A client reset can make getpeername fail before the server closes its
+	// descriptor, so count that socket until close.
+	inline int serverConnections(int port) {
+		int count = 0;
+		for (int fd : openFds()) {
+			sockaddr_in local;
+			socklen_t len = sizeof(local);
+			int listening = 0;
+			socklen_t optLen = sizeof(listening);
+			if (getsockname(fd, (sockaddr*)&local, &len) == 0 && local.sin_family == AF_INET &&
+				ntohs(local.sin_port) == port && getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &optLen) == 0 &&
+				listening == 0) {
+				++count;
+			}
+		}
+		return count;
+	}
+
+	// Waits until the server holds exactly want connections on port.
+	inline bool waitServerConnections(int port, int want, int& last, long long limitMs = kSafetyNetMs) {
+		return waitUntil([&] { last = serverConnections(port); return last == want; }, limitMs);
+	}
+
+	inline int serverEndOf(int fd) {
+		sockaddr_in local;
+		socklen_t len = sizeof(local);
+		if (getsockname(fd, (sockaddr*)&local, &len) != 0) {
+			return -1;
+		}
+		for (int other : openFds()) {
+			sockaddr_in peer;
+			socklen_t peerLen = sizeof(peer);
+			if (other != fd && getpeername(other, (sockaddr*)&peer, &peerLen) == 0 && peer.sin_family == AF_INET &&
+				peer.sin_port == local.sin_port && peer.sin_addr.s_addr == local.sin_addr.s_addr) {
+				return other;
+			}
+		}
+		return -1;
+	}
+
+#ifdef __linux__
+	inline int tcpState(int fd) {
+		tcp_info info;
+		socklen_t len = sizeof(info);
+		if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0) {
+			return -1;
+		}
+		return info.tcpi_state;
+	}
+#endif
+
+	inline bool peerHasClosed(int fd) {
+#ifdef __linux__
+		return tcpState(fd) != TCP_ESTABLISHED;
+#else
+		pollfd p;
+		p.fd = fd;
+		p.events = POLLIN;
+		p.revents = 0;
+		return poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)) != 0;
+#endif
+	}
 	inline std::string toHex(const std::string& s) {
 		static const char* digits = "0123456789abcdef";
 		std::string out;
@@ -276,6 +383,19 @@ namespace testsupport {
 		int fd_;
 		std::string buf_;
 	};
+
+	inline bool closedAtOnce(RawConn& conn, std::chrono::steady_clock::time_point sent) {
+		return conn.peerClosed() && millisSince(sent) < kServiceDeadlineMs;
+	}
+
+	inline bool closedAfter(RawConn& conn, const Response& res, std::chrono::steady_clock::time_point sent) {
+		if (res.headers.find("Connection: close\r\n") == std::string::npos) {
+			return false;
+		}
+		const std::string probe = "GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		::send(conn.fd(), probe.data(), probe.size(), MSG_NOSIGNAL);
+		return closedAtOnce(conn, sent);
+	}
 	// One request on a fresh connection.
 	inline Response oneShot(int port, const std::string& data, int timeoutSec = 120) {
 		RawConn conn;
