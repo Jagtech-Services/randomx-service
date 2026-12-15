@@ -77,6 +77,10 @@ int main() {
 	expectLine(httpGet("/" + std::string(1000, 'a'), false), "HTTP/1.1 414 URI Too Long", "URI over the limit");
 	expectLine(postWithoutType("/hash"), "HTTP/1.1 415 Unsupported Media Type", "hash without a Content-Type");
 	expectLine(hashRequest(kKeyB), "HTTP/1.1 422 Unprocessable Entity", "hash with a seed that is not held");
+	expectLine("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\nConnection: close\r\n\r\n",
+		"HTTP/1.1 411 Length Required", "hash without body framing");
+	expectLine("POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\nContent-Length: 20001\r\nConnection: close\r\n\r\n",
+		"HTTP/1.1 413 Payload Too Large", "oversized length answered from headers");
 	// Known to the HTTP layer, not sent by the service today.
 	check(std::string(httplib::detail::status_message(405)) == "Method Not Allowed", "reason phrase of 405");
 	check(std::string(httplib::detail::status_message(411)) == "Length Required", "reason phrase of 411");

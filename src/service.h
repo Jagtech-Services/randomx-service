@@ -58,6 +58,8 @@ namespace randomx {
 		~Service();
 		bool run(const char* hostname, int port);
 		void stop();
+		// Test fixture override; set before run(). The default is five seconds.
+		void setKeepAliveTimeout(int seconds);
 		// Creates a virtual machine for the given variant (0 = rx/0,
 		// 1 = rx/2). It is not bound to a usable seed until
 		// bindWorkerToSlot() points it at one.

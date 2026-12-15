@@ -115,16 +115,22 @@ namespace {
 		check(res.status == 200 && res.body == kHashA, "Content-Length body: status " + std::to_string(res.status));
 	}
 
-	Response postWithoutLength(const std::string& body) {
+	Response postWithoutLength(const std::string& body, bool halfClose, long long& ms) {
 		RawConn conn;
 		if (!conn.open(port, 30)) {
 			return Response();
 		}
 		std::string request = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
-			"RandomX-Seed: " + toHex(kKeyA) + "\r\nConnection: close\r\n\r\n" + body;
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\n\r\n" + body;
+		auto start = std::chrono::steady_clock::now();
 		conn.send(request);
-		shutdown(conn.fd(), SHUT_WR);
-		return conn.read();
+		if (halfClose) { shutdown(conn.fd(), SHUT_WR); }
+		Response res = conn.read();
+		ms = millisSince(start);
+		if (res.status != -1) {
+			check(closedAfter(conn, res, start), "the connection is closed after a request without a length");
+		}
+		return res;
 	}
 
 	void bodyLimits() {
@@ -143,15 +149,31 @@ namespace {
 			Response res = oneShot(port, chunkedHead() + body + "0\r\n\r\n", 30);
 			check(res.status == 200 && res.body.size() == 64, "chunked body of exactly 20000 bytes: status " + std::to_string(res.status));
 		}
-		{
-			Response res = postWithoutLength(std::string(30000, 'x'));
-			check(res.status == 413, "body of 30000 bytes without Content-Length: status " + std::to_string(res.status));
-			expectAlive("body of 30000 bytes without Content-Length");
+		const std::string bodies[] = { std::string(), std::string(kInput), std::string(30000, 'x') };
+		for (int i = 0; i < 3; ++i) {
+			for (int halfClose = 0; halfClose < 2; ++halfClose) {
+				long long ms = 0;
+				Response res = postWithoutLength(bodies[i], halfClose != 0, ms);
+				check(res.status == 411 && ms < kServiceDeadlineMs,
+					"body without framing answered 411 before its deadline: status " + std::to_string(res.status) +
+					", elapsed " + std::to_string(ms));
+			}
 		}
-		{
-			Response res = postWithoutLength(kInput);
-			check(res.status == 200 && res.body == kHashA, "small body without Content-Length: status " + std::to_string(res.status));
-		}
+		expectAlive("bodies without Content-Length");
+	}
+
+	void ambiguousFraming() {
+		std::string head = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
+			"RandomX-Seed: " + toHex(kKeyA) + "\r\nTransfer-Encoding: chunked\r\n";
+		std::string smuggled = "GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		std::string body = "0\r\n\r\n" + smuggled;
+		RawConn conn;
+		check(conn.open(port, 10), "connect for TE+CL");
+		Response res = conn.request(head + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+		check(res.status == 400, "Transfer-Encoding and Content-Length: status " + std::to_string(res.status));
+		Response next = conn.read();
+		check(next.status == -1, "the request in the body is not served: status " + std::to_string(next.status));
+		expectAlive("Transfer-Encoding and Content-Length");
 	}
 
 	// Empty inputs are valid RandomX inputs. They used to reach memcpy with
@@ -245,6 +267,7 @@ int main() {
 	chunkedBodies();
 	contentLengths();
 	bodyLimits();
+	ambiguousFraming();
 	emptyInputs();
 	headerLimits();
 
