@@ -102,18 +102,25 @@ namespace {
 		check(info.body.find("\"seed\": \"\"") != std::string::npos,
 			what + "/info reports the empty seed as built: " + info.body);
 
+		const std::string empty;
 		for (const char* algorithm : { "rx/0", "rx/2" }) {
 			bool v2 = std::string(algorithm) == "rx/2";
 			for (const char* input : kInputs) {
 				const std::string want = reference.hash(input, v2);
-				// Several times, so that with more than one worker each of
-				// them gets a turn before any other seed is loaded.
+				// Several times, so that with more than one worker each gets a
+				// turn, without the seed header and with an explicit empty one.
 				for (size_t i = 0; i < 2 * workers; ++i) {
-					std::string got = hashWith(port, nullptr, algorithm, input);
+					std::string got = hashWith(port, i % 2 ? &empty : nullptr, algorithm, input);
 					check(got == want, what + algorithm + " hash of \"" + input + "\" with the empty seed: " + got + ", want " + want);
 				}
 			}
 		}
+
+		// Another seed, then explicitly select the still-resident empty seed.
+		check(oneShot(port, seedRequest(kKeyA)).status == 204, what + "POST /seed A");
+		const std::string seedA = toHex(kKeyA);
+		check(hashWith(port, &seedA, "rx/0", kInput) == kHashA, what + "hash with seed A");
+		check(hashWith(port, &empty, "rx/0", kInput) == reference.hash(kInput, false), what + "hash with the empty seed after seed A");
 
 		server.stop();
 	}

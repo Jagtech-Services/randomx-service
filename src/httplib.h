@@ -32,6 +32,10 @@
 #define CPPHTTPLIB_READ_TIMEOUT_SECOND 5
 #define CPPHTTPLIB_READ_TIMEOUT_USECOND 0
 #define CPPHTTPLIB_REQUEST_URI_MAX_LENGTH 256
+// Longest request line or header line read at all, and most header fields
+// in a message; anything beyond is a 414 (request line) or 400.
+#define CPPHTTPLIB_HEADER_MAX_LENGTH 8192
+#define CPPHTTPLIB_HEADER_MAX_COUNT 100
 #define CPPHTTPLIB_REDIRECT_MAX_COUNT 20
 #define CPPHTTPLIB_PAYLOAD_MAX_LENGTH (20000u)
 #define CPPHTTPLIB_RECV_BUFSIZ size_t(4096u)
@@ -117,6 +121,7 @@ typedef int socket_t;
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -835,9 +840,18 @@ template <class Fn> void split(const char *b, const char *e, char d, Fn fn) {
 // to store data. The call can set memory on stack for performance.
 class stream_line_reader {
 public:
-  stream_line_reader(Stream &strm, char *fixed_buffer, size_t fixed_buffer_size)
+  // max_line_length: getline() fails on a longer line (exceeded() then
+  // tells it apart from end of stream). The default is no limit.
+  stream_line_reader(Stream &strm, char *fixed_buffer, size_t fixed_buffer_size,
+                     size_t max_line_length =
+                         std::numeric_limits<size_t>::max())
       : strm_(strm), fixed_buffer_(fixed_buffer),
-        fixed_buffer_size_(fixed_buffer_size) {}
+        fixed_buffer_size_(fixed_buffer_size), fixed_buffer_used_size_(0),
+        max_line_length_(max_line_length), exceeded_(false) {
+    fixed_buffer_[0] = '\0';
+  }
+
+  bool exceeded() const { return exceeded_; }
 
   const char *ptr() const {
     if (glowable_buffer_.empty()) {
@@ -857,6 +871,7 @@ public:
 
   bool getline() {
     fixed_buffer_used_size_ = 0;
+    fixed_buffer_[0] = '\0';
     glowable_buffer_.clear();
 
     for (size_t i = 0;; i++) {
@@ -871,6 +886,11 @@ public:
         } else {
           break;
         }
+      }
+
+      if (i >= max_line_length_) {
+        exceeded_ = true;
+        return false;
       }
 
       append(byte);
@@ -899,6 +919,8 @@ private:
   char *fixed_buffer_;
   const size_t fixed_buffer_size_;
   size_t fixed_buffer_used_size_;
+  const size_t max_line_length_;
+  bool exceeded_;
   std::string glowable_buffer_;
 };
 
@@ -1283,22 +1305,53 @@ inline uint64_t get_header_value_uint64(const Headers &headers, const char *key,
   return def;
 }
 
+inline bool is_header_space(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+         c == '\f';
+}
+
+// Splits "Name: value\r\n" into a name and a value without surrounding
+// white space. A value may be empty; a line without a colon is ignored.
+// This replaces a regex match whose recursion grew with the line length.
+inline bool parse_header_line(const char *line, size_t len, std::string &key,
+                              std::string &val) {
+  if (len < 2 || line[len - 2] != '\r' || line[len - 1] != '\n') {
+    return false;
+  }
+  len -= 2;
+  size_t colon = 1;
+  while (colon < len && line[colon] != ':') {
+    ++colon;
+  }
+  if (colon >= len) { return false; }
+  size_t begin = colon + 1;
+  while (begin < len && is_header_space(line[begin])) {
+    ++begin;
+  }
+  size_t end = len;
+  while (end > begin && is_header_space(line[end - 1])) {
+    --end;
+  }
+  key.assign(line, colon);
+  val.assign(line + begin, end - begin);
+  return true;
+}
+
+// Fails on end of stream, an overlong line or more than 100 fields.
 inline bool read_headers(Stream &strm, Headers &headers) {
-  static std::regex re(R"((.+?):\s*(.+?)\s*\r\n)");
 
   const auto bufsiz = 2048;
   char buf[bufsiz];
 
-  stream_line_reader reader(strm, buf, bufsiz);
+  stream_line_reader reader(strm, buf, bufsiz, CPPHTTPLIB_HEADER_MAX_LENGTH);
 
-  for (;;) {
+  for (size_t lines = 0;; ++lines) {
     if (!reader.getline()) { return false; }
     if (!strcmp(reader.ptr(), "\r\n")) { break; }
-    std::cmatch m;
-    if (std::regex_match(reader.ptr(), m, re)) {
-      auto key = std::string(m[1]);
-      auto val = std::string(m[2]);
-      headers.emplace(key, val);
+    if (lines >= CPPHTTPLIB_HEADER_MAX_COUNT) { return false; }
+    std::string key, val;
+    if (parse_header_line(reader.ptr(), reader.size(), key, val)) {
+      headers.emplace(std::move(key), std::move(val));
     }
   }
 
@@ -1357,34 +1410,73 @@ inline bool read_content_without_length(Stream &strm, ContentReceiverCore out) {
   return true;
 }
 
+// Parses a chunk-size line: hex digits, optionally followed by chunk
+// extensions (";name=value"), then CRLF. Returns false for anything else,
+// including a size that does not fit in 64 bits; never throws.
+inline bool parse_chunk_size(const char *line, size_t len, uint64_t &size) {
+  size_t i = 0;
+  uint64_t value = 0;
+  for (; i < len; ++i) {
+    auto c = line[i];
+    int digit;
+    if (c >= '0' && c <= '9') {
+      digit = c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+      digit = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+      digit = c - 'A' + 10;
+    } else {
+      break;
+    }
+    if (value > (std::numeric_limits<uint64_t>::max() >> 4)) { return false; }
+    value = (value << 4) | static_cast<uint64_t>(digit);
+  }
+  if (i == 0) { return false; }
+  while (i < len && (line[i] == ' ' || line[i] == '\t')) {
+    ++i;
+  }
+  if (i < len && line[i] == ';') {
+    while (i < len && line[i] != '\r') {
+      ++i;
+    }
+  }
+  if (len - i != 2 || line[i] != '\r' || line[i + 1] != '\n') { return false; }
+  size = value;
+  return true;
+}
+
+// Chunk-size and other lines in a chunked body longer than this are
+// malformed.
+#define CPPHTTPLIB_CHUNK_LINE_MAX_LENGTH 1024
+
 inline bool read_content_chunked(Stream &strm, ContentReceiverCore out) {
   const auto bufsiz = 16;
   char buf[bufsiz];
 
-  stream_line_reader reader(strm, buf, bufsiz);
+  stream_line_reader reader(strm, buf, bufsiz, CPPHTTPLIB_CHUNK_LINE_MAX_LENGTH);
 
-  if (!reader.getline()) { return false; }
-
-  auto chunk_len = std::stoi(reader.ptr(), 0, 16);
+  uint64_t chunk_len = 0;
+  if (!reader.getline() ||
+      !parse_chunk_size(reader.ptr(), reader.size(), chunk_len)) {
+    return false;
+  }
 
   while (chunk_len > 0) {
     if (!read_content_with_length(strm, chunk_len, nullptr, out)) {
       return false;
     }
 
-    if (!reader.getline()) { return false; }
+    // The CRLF that ends the chunk's data.
+    if (!reader.getline() || strcmp(reader.ptr(), "\r\n")) { return false; }
 
-    if (strcmp(reader.ptr(), "\r\n")) { break; }
-
-    if (!reader.getline()) { return false; }
-
-    chunk_len = std::stoi(reader.ptr(), 0, 16);
+    if (!reader.getline() ||
+        !parse_chunk_size(reader.ptr(), reader.size(), chunk_len)) {
+      return false;
+    }
   }
 
-  if (chunk_len == 0) {
-    // Reader terminator after chunks
-    if (!reader.getline() || strcmp(reader.ptr(), "\r\n")) return false;
-  }
+  // The CRLF after the last (empty) chunk.
+  if (!reader.getline() || strcmp(reader.ptr(), "\r\n")) { return false; }
 
   return true;
 }
@@ -1392,6 +1484,30 @@ inline bool read_content_chunked(Stream &strm, ContentReceiverCore out) {
 inline bool is_chunked_transfer_encoding(const Headers &headers) {
   return !strcasecmp(get_header_value(headers, "Transfer-Encoding", 0, ""),
                      "chunked");
+}
+
+// Every Content-Length header of a message: one or more equal decimal
+// numbers that fit in 64 bits. Never throws.
+inline bool parse_content_length(const Headers &headers, uint64_t &len) {
+  auto range = headers.equal_range("Content-Length");
+  bool found = false;
+  for (auto it = range.first; it != range.second; ++it) {
+    const auto &text = it->second;
+    if (text.empty()) { return false; }
+    uint64_t value = 0;
+    for (auto c : text) {
+      if (c < '0' || c > '9') { return false; }
+      auto digit = static_cast<uint64_t>(c - '0');
+      if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10) {
+        return false;
+      }
+      value = value * 10 + digit;
+    }
+    if (found && value != len) { return false; }
+    len = value;
+    found = true;
+  }
+  return found;
 }
 
 template <typename T>
@@ -1426,18 +1542,43 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
   auto ret = true;
   auto exceed_payload_max_length = false;
 
-  if (is_chunked_transfer_encoding(x.headers)) {
-    ret = read_content_chunked(strm, out);
+  // The limit applies to the body as received, however it is delimited:
+  // a chunked body or one without Content-Length used to be read without
+  // any bound.
+  size_t received = 0;
+  ContentReceiverCore limited = [&](const char *buf, size_t n) {
+    if (n > payload_max_length - received) {
+      exceed_payload_max_length = true;
+      return false;
+    }
+    received += n;
+    return out(buf, n);
+  };
+
+  uint64_t len = 0;
+  if (has_header(x.headers, "Transfer-Encoding")) {
+    // The only transfer coding this server reads is chunked; a body in
+    // any other coding cannot be delimited, so the request is malformed.
+    if (x.get_header_value_count("Transfer-Encoding") != 1 ||
+        !is_chunked_transfer_encoding(x.headers)) {
+      status = 400;
+      return false;
+    }
+    ret = read_content_chunked(strm, limited);
   } else if (!has_header(x.headers, "Content-Length")) {
-    ret = read_content_without_length(strm, out);
+    ret = read_content_without_length(strm, limited);
+  } else if (!parse_content_length(x.headers, len)) {
+    // Not a decimal number, out of range, or several that disagree:
+    // where the body ends is unknown.
+    status = 400;
+    return false;
   } else {
-    auto len = get_header_value_uint64(x.headers, "Content-Length", 0);
     if (len > payload_max_length) {
       exceed_payload_max_length = true;
       skip_content_with_length(strm, len);
       ret = false;
     } else if (len > 0) {
-      ret = read_content_with_length(strm, len, progress, out);
+      ret = read_content_with_length(strm, len, progress, limited);
     }
   }
 
@@ -2528,15 +2669,23 @@ Server<W>::process_request(W& worker, Stream &strm, bool last_connection,
   constexpr auto bufsiz = 2048;
   char buf[bufsiz];
 
-  detail::stream_line_reader reader(strm, buf, bufsiz);
-
-  // Connection has been closed on client
-  if (!reader.getline()) { return false; }
-
   Request req;
   Response res;
 
   res.version = "HTTP/1.1";
+
+  detail::stream_line_reader reader(strm, buf, bufsiz,
+                                    CPPHTTPLIB_HEADER_MAX_LENGTH);
+
+  if (!reader.getline()) {
+    if (reader.exceeded()) {
+      res.status = 414;
+      connection_close = true;
+      return write_response(worker, strm, last_connection, req, res);
+    }
+    // Connection has been closed on client.
+    return false;
+  }
 
   // Check if the request URI doesn't exceed the limit
   if (reader.size() > CPPHTTPLIB_REQUEST_URI_MAX_LENGTH) {
@@ -2550,6 +2699,7 @@ Server<W>::process_request(W& worker, Stream &strm, bool last_connection,
   if (!parse_request_line(reader.ptr(), req) ||
       !detail::read_headers(strm, req.headers)) {
     res.status = 400;
+    connection_close = true;
     return write_response(worker, strm, last_connection, req, res);
   }
 
@@ -2577,18 +2727,8 @@ Server<W>::process_request(W& worker, Stream &strm, bool last_connection,
       return write_response(worker, strm, last_connection, req, res);
     }
 
-    const auto &content_type = req.get_header_value("Content-Type");
-
-    if (!content_type.find("application/x-www-form-urlencoded")) {
-      detail::parse_query_text(req.body, req.params);
-    } else if (!content_type.find("multipart/form-data")) {
-      std::string boundary;
-      if (!detail::parse_multipart_boundary(content_type, boundary) ||
-          !detail::parse_multipart_formdata(boundary, req.body, req.files)) {
-        res.status = 400;
-        return write_response(worker, strm, last_connection, req, res);
-      }
-    }
+    // This service has no form handlers. The multipart parser used a regex
+    // over body lines, which could recurse on untrusted input.
   }
 
   //Elekto: disable ranges
