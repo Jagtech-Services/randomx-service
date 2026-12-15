@@ -177,6 +177,7 @@ namespace randomx {
 		// leaves their priority as it is. Linux only, where the nice value
 		// is per thread; no effect elsewhere. Takes effect at the next
 		// build; going back to a smaller value needs CAP_SYS_NICE.
+		// Values outside 0 through 19 are clamped.
 		void setBuildNice(int nice);
 		static int defaultBuildNice() { return 0; }
 		// Whether setBuildNice has an effect on this platform.

@@ -310,7 +310,7 @@ namespace randomx {
 	}
 
 	void SeedSlots::setBuildNice(int nice) {
-		buildNice_.store(nice < 0 ? 0 : nice);
+		buildNice_.store(std::max(0, std::min(19, nice)));
 	}
 
 	bool SeedSlots::buildNiceSupported() {

@@ -129,6 +129,7 @@ namespace randomx {
 		// nice value this much higher (at most 19). 0 leaves their priority
 		// as it is; no effect on other systems. Set it before the first
 		// build (see -build-nice in main.cpp).
+		// Values outside 0 through 19 are clamped.
 		void setBuildNice(int nice);
 		static int getDefaultBuildNice();
 		static bool buildNiceSupported();

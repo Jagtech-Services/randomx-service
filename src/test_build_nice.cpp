@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "test_support.h"
 #include "utility.h"
 
+#include <algorithm>
 #include <climits>
 #include <fstream>
 #include <iostream>
@@ -161,7 +162,7 @@ namespace {
 
 	void expectBuild(const std::string& what, bool set, int nice, int base) {
 		Seen seen = buildWith(set, nice, base);
-		int want = std::min(19, base + nice);
+		int want = std::min(19, base + std::max(0, std::min(19, nice)));
 		std::cout << what << ": builder thread " << seen.builderTid << " at nice " << seen.builderNice << ", want " << want
 			<< std::endl;
 		check(seen.builderTid != 0 && seen.builderNice == want, what + ": the builder ran at nice " +
@@ -189,6 +190,8 @@ int main() {
 	expectBuild("-build-nice 10", true, 10, base);
 	expectBuild("-build-nice 3", true, 3, base);
 	expectBuild("-build-nice 0", true, 0, base);
+	expectBuild("API negative nice", true, -1, base);
+	expectBuild("API large nice", true, INT_MAX, base);
 
 	if (failures() != 0) {
 		std::cerr << "FAIL: " << failures() << " check(s) failed" << std::endl;
