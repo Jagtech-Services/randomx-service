@@ -190,6 +190,12 @@ if(UNIX)
   add_test(NAME seed_waiters COMMAND randomx-service-test-seed_waiters)
   set_tests_properties(seed_waiters PROPERTIES TIMEOUT 300)
 
+  add_executable(randomx-service-test-build_nice src/test_build_nice.cpp)
+  set_property(TARGET randomx-service-test-build_nice PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-build_nice PRIVATE randomx-service-core)
+  add_test(NAME build_nice COMMAND randomx-service-test-build_nice)
+  set_tests_properties(build_nice PROPERTIES TIMEOUT 300)
+
   add_executable(randomx-service-test-access_log src/test_access_log.cpp)
   set_property(TARGET randomx-service-test-access_log PROPERTY CXX_STANDARD 11)
   target_link_libraries(randomx-service-test-access_log PRIVATE randomx-service-core)

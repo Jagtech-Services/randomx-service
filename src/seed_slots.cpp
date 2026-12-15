@@ -30,11 +30,18 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "hex.h"
 #include "log.h"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstring>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace randomx {
 
@@ -78,12 +85,57 @@ namespace randomx {
 				std::chrono::steady_clock::now() - start).count();
 		}
 
+#if defined(__linux__)
+		// On Linux the nice value belongs to a thread, and setpriority with
+		// PRIO_PROCESS and a thread id sets that thread's alone. (Elsewhere
+		// PRIO_PROCESS is the whole process, so nothing is changed there.)
+		id_t threadId() {
+			return (id_t)syscall(SYS_gettid);
+		}
+
+		bool currentThreadNice(int& nice) {
+			errno = 0;
+			int value = getpriority(PRIO_PROCESS, threadId());
+			if (value == -1 && errno != 0) {
+				return false;
+			}
+			nice = value;
+			return true;
+		}
+
+		bool setCurrentThreadNice(int nice, std::string& error) {
+			if (setpriority(PRIO_PROCESS, threadId(), nice) != 0) {
+				error = strerror(errno);
+				return false;
+			}
+			return true;
+		}
+#endif
+
+		// A dataset thread: the builder's nice value (Linux threads inherit
+		// it from the thread that creates them; set again to be sure), then
+		// its share of the dataset.
+		void initDatasetPart(randomx_dataset* dataset, randomx_cache* cache, uint32_t startItem, uint32_t count,
+			bool setNice, int nice) {
+#if defined(__linux__)
+			if (setNice) {
+				std::string error;
+				setCurrentThreadNice(nice, error);
+			}
+#else
+			(void)setNice;
+			(void)nice;
+#endif
+			randomx_init_dataset(dataset, cache, startItem, count);
+		}
+
 	}
 
 	SeedSlots::SeedSlots(size_t slots, int flags, bool autoFlags, size_t buildThreads) :
 		flags_(RANDOMX_FLAG_DEFAULT),
 		buildThreads_(buildThreads > 0 ? buildThreads : 1),
-		initialized_(false)
+		initialized_(false),
+		buildNice_(defaultBuildNice())
 	{
 		if (slots == 0) {
 			slots = 1;
@@ -255,6 +307,51 @@ namespace randomx {
 	void SeedSlots::setBuildHook(BuildHook hook) {
 		std::lock_guard<std::mutex> lock(mutex_);
 		hook_ = hook;
+	}
+
+	void SeedSlots::setBuildNice(int nice) {
+		buildNice_.store(std::max(0, std::min(19, nice)));
+	}
+
+	bool SeedSlots::buildNiceSupported() {
+#if defined(__linux__)
+		return true;
+#else
+		return false;
+#endif
+	}
+
+	int SeedSlots::prepareBuildNice() {
+#if defined(__linux__)
+		if (!niceKnown_) {
+			// The builder thread has its creator's nice value until it
+			// first sets its own: that is the rest of the service's.
+			niceKnown_ = currentThreadNice(baseNice_);
+			appliedNice_ = baseNice_;
+			if (!niceKnown_) {
+				logLine(std::string("seed slot builds: could not read the builder's nice value (") + strerror(errno) +
+					"); builds run at the priority of the rest of the service");
+			}
+		}
+		if (!niceKnown_) {
+			return kKeepNice;
+		}
+		int target = std::min(19, baseNice_ + buildNice_.load());
+		if (target != appliedNice_ && target != triedNice_) {
+			triedNice_ = target;
+			std::string error;
+			if (setCurrentThreadNice(target, error)) {
+				appliedNice_ = target;
+			}
+			else {
+				logLine("seed slot builds: could not set nice " + std::to_string(target) + " (" + error +
+					"); builds run at nice " + std::to_string(appliedNice_));
+			}
+		}
+		return appliedNice_;
+#else
+		return kKeepNice;
+#endif
 	}
 
 	int SeedSlots::findReady(const std::string& seedHex) const {
@@ -466,10 +563,11 @@ namespace randomx {
 			auto buildStart = std::chrono::steady_clock::now();
 			bool ok = true;
 			try {
+				int nice = prepareBuildNice();
 				if (hook) {
 					hook(victim, request->seedHex);
 				}
-				build(victim, request->seed);
+				build(victim, request->seed, nice);
 			}
 			catch (const std::exception& e) {
 				ok = false;
@@ -510,7 +608,7 @@ namespace randomx {
 		}
 	}
 
-	void SeedSlots::build(size_t index, const std::string& seed) {
+	void SeedSlots::build(size_t index, const std::string& seed, int nice) {
 		// Only the builder thread touches this slot's memory, and only while
 		// the slot is Building with no pins.
 		randomx_cache* cache = slots_[index].cache;
@@ -528,11 +626,12 @@ namespace randomx {
 		uint32_t perThread = itemCount / (uint32_t)threads;
 		uint32_t remainder = itemCount % (uint32_t)threads;
 		std::vector<std::thread> workers;
+		bool setNice = nice != kKeepNice;
 		uint32_t startItem = 0;
 		try {
 			for (size_t i = 0; i < threads; ++i) {
 				uint32_t count = perThread + (i == threads - 1 ? remainder : 0);
-				workers.push_back(std::thread(&randomx_init_dataset, dataset, cache, startItem, count));
+				workers.push_back(std::thread(&initDatasetPart, dataset, cache, startItem, count, setNice, nice));
 				startItem += count;
 			}
 		}
