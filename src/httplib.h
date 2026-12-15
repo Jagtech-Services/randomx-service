@@ -3421,10 +3421,7 @@ inline bool Server::write_response(Stream &strm, bool last_connection,
   if (last_connection ||
       detail::has_connection_option(req.headers, "close")) {
     res.set_header("Connection", "close");
-  }
-
-  if (!last_connection &&
-      detail::has_connection_option(req.headers, "keep-alive")) {
+  } else if (detail::has_connection_option(req.headers, "keep-alive")) {
     res.set_header("Connection", "Keep-Alive");
   }
 
