@@ -28,6 +28,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -48,6 +49,27 @@ inline void readIntOption(const char* option, int argc, char** argv, int& out, i
 		}
 	}
 	out = defaultValue;
+}
+
+// For an option whose value may be 0: false if it is given without a
+// value or with one that is not a whole number from min to max.
+inline bool readRangedIntOption(const char* option, int argc, char** argv, int& out, int defaultValue, int min, int max) {
+	out = defaultValue;
+	for (int i = 0; i < argc; ++i) {
+		if (strcmp(argv[i], option) == 0) {
+			if (i + 1 == argc) {
+				return false;
+			}
+			char* end = nullptr;
+			long value = strtol(argv[i + 1], &end, 10);
+			if (end == argv[i + 1] || *end != '\0' || value < min || value > max) {
+				return false;
+			}
+			out = (int)value;
+			return true;
+		}
+	}
+	return true;
 }
 
 inline void readStringOption(const char* option, int argc, char** argv, std::string& out, const char* defaultValue) {
