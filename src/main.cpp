@@ -91,6 +91,8 @@ int main(int argc, char** argv) {
 		std::cout << "Build: " << randomx::Service::buildId() << ", RandomX " << randomx::Service::randomxVersion() << std::endl;
 		std::cout << "Threads: " << threads << ", Flags: " << svc.getFlags() << ", Seed slots: " << seeds
 			<< ", Default algorithm: " << randomx::Service::algorithmName(algorithm) << std::endl;
+		std::cout << "Mode: " << (svc.fullMemory() ? "full-memory (a dataset per seed slot)"
+			: "LIGHT (cache only, every hash is several times slower)") << std::endl;
 		std::cout << "Build nice: " << buildNice;
 		if (buildNice == 0) {
 			std::cout << " (builds run at the priority of hashing)";
