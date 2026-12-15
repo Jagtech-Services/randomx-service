@@ -178,7 +178,7 @@ namespace randomx {
 		// is per thread; no effect elsewhere. Takes effect at the next
 		// build; going back to a smaller value needs CAP_SYS_NICE.
 		void setBuildNice(int nice);
-		static int defaultBuildNice() { return 10; }
+		static int defaultBuildNice() { return 0; }
 		// Whether setBuildNice has an effect on this platform.
 		static bool buildNiceSupported();
 

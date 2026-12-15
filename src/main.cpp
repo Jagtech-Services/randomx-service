@@ -41,7 +41,7 @@ void printUsage(const char* exe) {
 		<< "  -flags <number>    Use specific RandomX flags (default: auto)" << std::endl
 		<< "  -seeds <number>    Number of concurrently-held seed/cache/dataset slots (default: 3)" << std::endl
 		<< "  -algo <string>     Algorithm for requests that do not name one: rx/0 or rx/2 (default: rx/0)" << std::endl
-		<< "  -build-nice <n>    Build seeds at a lower priority than hashing: nice +n, 0 to 19 (default: 10; Linux only)" << std::endl
+		<< "  -build-nice <n>    Build seeds at a lower priority than hashing: nice +n, 0 to 19 (default: 0; Linux only)" << std::endl
 		<< "  -origin <string>   Allow cross-origin requests from a specific web page" << std::endl
 		<< "  -log               Log all HTTP requests to stdout" << std::endl
 		<< "  -help              Display this message" << std::endl;

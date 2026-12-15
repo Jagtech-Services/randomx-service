@@ -38,16 +38,11 @@ With `-seeds 2` or more, a pool can send the next seed with `POST /seed` before 
 
 ### Build priority
 
-On Linux, builds run at a lower CPU priority than hashing: the builder thread and the threads that initialize a dataset get a nice value 10 higher than the rest of the service (`-build-nice`, from 0 to 19; the result is at most 19). When hashing leaves CPU time free, a build uses it and takes as long as on an idle machine. When hashing keeps every CPU busy, the scheduler gives a build thread about a tenth of the CPU time of a hashing thread (nice 10 against nice 0), so hashes with the seeds already held keep their throughput and latency, and the build takes longer: at full hashing load several times longer, which for a full-memory build on a 4-core machine can be a few minutes.
+By default, builds run at the same CPU priority as hashing (`-build-nice 0`). On Linux, setting `-build-nice` to 1 through 19 lowers the priority of the builder and dataset threads by raising their nice value by that amount (at most 19). This leaves more CPU time for hashes with resident seeds, but can make a waiting `POST /seed` take much longer. On other systems the option has no effect. Startup output shows the value in use (`Build nice: 0`).
 
-That suits the ways a build happens in a pool:
+On the four-CPU load test for this release, three full-memory builds under saturated hashing took 20–23 seconds at nice 0 while resident seeds served 441–505 hashes/s. At nice 10, builds took 68–79 seconds while resident seeds served 721–831 hashes/s. With four additional busy loops in the service's CPU scheduling group, nice-10 builds took 213–303 seconds, exceeding go-xmr-lib 1.2.0's two-minute `POST /seed` timeout; nice-0 builds took 30–35 seconds. These figures are measurements on one test machine, not time limits. A nice-10 setting is useful when the next seed is pre-warmed well ahead of an epoch change and current-seed throughput matters more than build time.
 
-* pre-warming the next seed, which is known about two hours ahead: nobody waits for that build;
-* a seed that is not held, after a restart or at an epoch change without pre-warming: its hashes are answered `403` or `422` at once and cost almost no CPU, so the build gets the CPU that hashing gives up.
-
-The case to watch is a seed still in use that was evicted while hashing with the other seeds keeps every CPU busy: its clients wait in `POST /seed` for the whole build, and go-xmr-lib gives up on a `POST /seed` after 2 minutes (1.1.0 after 10 seconds). Keep `-seeds` at 3 or more so that the seeds in use are not evicted, or lower `-build-nice`; `-build-nice 0` builds at the priority of hashing, as before this option. On other systems the option has no effect. The startup output shows the value in use (`Build nice: 10`).
-
-Other programs count as well. A nice value works against every busy thread the scheduler keeps in the same group as the service, not only against the service's own hashing: that group is the service's control group where CPU control is on for it (a container, or a systemd unit with `CPUWeight=` set), otherwise its session where autogroups are on (`kernel.sched_autogroup_enabled`, the default in most distributions), otherwise the whole machine. A pool process or a monerod that keeps the CPUs busy at normal priority in that group slows a build exactly as hashing does, also while the service has nothing to hash, and after a restart that is the time during which every hash is answered `403`. On a 4-core machine with four busy loops of another program, a light-mode build took 7 seconds instead of 0.6 when they ran in the service's session, and 1 second when they ran in sessions of their own. A service started as its own systemd unit has a session of its own, so with autogroups on only its own hashing competes with its builds. Where the service shares its group with other busy programs, run it with `-build-nice 0`.
+Keep `-seeds` at 3 or more so that seeds still in use are less likely to be evicted. After a restart or an epoch change without pre-warming, hashes for a missing seed receive `403` or `422` until a client sends it with `POST /seed`; that client waits for the build. Other programs can also compete with builders when the scheduler puts them in the same group as the service, including a container, a systemd unit with CPU control, or a session with autogroups. If a build exceeds the caller's timeout, keep the default nice 0 and measure whether the machine has enough CPU and memory for the expected load.
 
 ### Memory
 
@@ -93,7 +88,7 @@ Supported options:
   -flags <number>    Use specific RandomX flags (default: auto)
   -seeds <number>    Number of concurrently-held seed/cache/dataset slots (default: 3)
   -algo <string>     Algorithm for requests that do not name one: rx/0 or rx/2 (default: rx/0)
-  -build-nice <n>    Build seeds at a lower priority than hashing: nice +n, 0 to 19 (default: 10; Linux only)
+  -build-nice <n>    Build seeds at a lower priority than hashing: nice +n, 0 to 19 (default: 0; Linux only)
   -origin <string>   Allow cross-origin requests from a specific web page
   -log               Log all HTTP requests to stdout
   -help              Display this message
@@ -130,7 +125,7 @@ The tests cover these cases.
 * `fd_exhaustion`: running out of file descriptors;
 * `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
 * `slow_clients` checks that unfinished requests and stalled readers leave other clients responsive, stalled writes end in a reset at the deadline, and idle connections close normally.
-* `build_nice`: a build runs at the nice value set with `-build-nice` (10 above the rest of the service by default, unchanged with 0), and no other thread's priority changes;
+* `build_nice`: a build runs at the nice value set with `-build-nice` (unchanged by default, or above the rest of the service when requested), and no other thread's priority changes;
 * `empty_seed`: the empty seed, also as the first seed, is hashed like any other (in light mode with the JIT compiler it used to get wrong hashes);
 * `access_log`: the access log holds one well-formed line for each request, whatever its path and `Referer` hold;
 * `seed_waiters`: the connections of clients that gave up on a waiting `POST /seed` are closed while the build still runs, and the clients that wait are answered from that one build;

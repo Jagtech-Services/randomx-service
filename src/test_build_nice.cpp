@@ -155,7 +155,7 @@ int main() {
 	check(base != INT_MIN, "nice value of the test's own thread");
 	std::cout << "the test runs at nice " << base << std::endl;
 	check(randomx::Service::buildNiceSupported(), "build nice is supported on Linux");
-	check(randomx::Service::getDefaultBuildNice() == 10, "the default build nice is 10");
+	check(randomx::Service::getDefaultBuildNice() == 0, "the default build nice is 0");
 
 	expectBuild("default", false, randomx::Service::getDefaultBuildNice(), base);
 	expectBuild("-build-nice 3", true, 3, base);
