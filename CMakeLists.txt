@@ -97,6 +97,12 @@ if(UNIX)
   add_test(NAME http_hardening COMMAND randomx-service-test-http_hardening)
   set_tests_properties(http_hardening PROPERTIES TIMEOUT 300)
 
+  add_executable(randomx-service-test-fd_exhaustion src/test_fd_exhaustion.cpp)
+  set_property(TARGET randomx-service-test-fd_exhaustion PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-fd_exhaustion PRIVATE randomx-service-core)
+  add_test(NAME fd_exhaustion COMMAND randomx-service-test-fd_exhaustion)
+  set_tests_properties(fd_exhaustion PROPERTIES TIMEOUT 300)
+
   add_executable(randomx-service-test-slow_clients src/test_slow_clients.cpp)
   set_property(TARGET randomx-service-test-slow_clients PROPERTY CXX_STANDARD 11)
   target_link_libraries(randomx-service-test-slow_clients PRIVATE randomx-service-core)

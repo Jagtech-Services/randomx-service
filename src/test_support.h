@@ -86,9 +86,23 @@ namespace testsupport {
 			std::chrono::steady_clock::now() - start).count();
 	}
 
+	// The tests wait for what they can observe (a counter, a connection's
+	// state, a test hook), never for a fixed time. Each wait still gives up
+	// after this long, so that a defect fails the test instead of hanging
+	// it; it is far above the time any of these waits takes (milliseconds,
+	// seconds under a sanitizer on a busy machine).
 	const long long kSafetyNetMs = 60000;
+
+	// The service's own deadlines: a request must arrive within 5 s of its
+	// first byte, an idle keep-alive connection is closed after 5 s, and a
+	// response must be taken within 5 s. What a test wants "at once" it
+	// wants before such a deadline, timed from before the action that
+	// starts it: a service that waits for the deadline cannot pass then,
+	// however fast the machine, and a correct one has seconds to spare.
 	const long long kServiceDeadlineMs = 5000;
 
+	// Waits until done() is true, looking every 5 ms, for at most limitMs.
+	// Returns done().
 	template <typename Done>
 	bool waitUntil(Done done, long long limitMs = kSafetyNetMs) {
 		auto start = std::chrono::steady_clock::now();
@@ -101,8 +115,7 @@ namespace testsupport {
 		return true;
 	}
 
-	// Enumerate this process's open descriptors. The service under test runs
-	// in this process, so its accepted sockets are observable here.
+	// The open descriptors of this process.
 	inline std::vector<int> openFds() {
 		std::vector<int> fds;
 		DIR* dir = opendir("/proc/self/fd");
@@ -126,8 +139,8 @@ namespace testsupport {
 	}
 
 	// Count the service's sockets on this local port except the listener.
-	// A client reset can make getpeername fail before the server closes its
-	// descriptor, so count that socket until close.
+	// A client reset can make getpeername fail before the server cancels
+	// the waiter and closes its descriptor. Count that socket until close.
 	inline int serverConnections(int port) {
 		int count = 0;
 		for (int fd : openFds()) {
@@ -149,6 +162,9 @@ namespace testsupport {
 		return waitUntil([&] { last = serverConnections(port); return last == want; }, limitMs);
 	}
 
+	// The server's end of the connection whose client end is fd. The
+	// service runs in this process, so that is one of its own sockets: the
+	// one whose peer is fd's local address. -1 if there is none (yet).
 	inline int serverEndOf(int fd) {
 		sockaddr_in local;
 		socklen_t len = sizeof(local);
@@ -167,6 +183,8 @@ namespace testsupport {
 	}
 
 #ifdef __linux__
+	// A socket's TCP state (TCP_ESTABLISHED, TCP_CLOSE_WAIT, ...), -1 if it
+	// cannot be read.
 	inline int tcpState(int fd) {
 		tcp_info info;
 		socklen_t len = sizeof(info);
@@ -177,6 +195,10 @@ namespace testsupport {
 	}
 #endif
 
+	// Whether the peer of a connected socket has closed or reset the
+	// connection (what has arrived before is not read). On Linux from the
+	// socket's TCP state, which is exact also while unread data is queued;
+	// elsewhere from poll.
 	inline bool peerHasClosed(int fd) {
 #ifdef __linux__
 		return tcpState(fd) != TCP_ESTABLISHED;
@@ -188,6 +210,7 @@ namespace testsupport {
 		return poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)) != 0;
 #endif
 	}
+
 	inline std::string toHex(const std::string& s) {
 		static const char* digits = "0123456789abcdef";
 		std::string out;
@@ -248,6 +271,7 @@ namespace testsupport {
 		std::string headers;
 		std::string body;
 	};
+
 	// A blocking client connection with a receive timeout.
 	class RawConn {
 	public:
@@ -384,10 +408,17 @@ namespace testsupport {
 		std::string buf_;
 	};
 
+	// Whether the server closed the connection at once, not at one of its
+	// deadlines: the stream ends (or is reset) before kServiceDeadlineMs
+	// has passed since sent, taken before the request was sent.
 	inline bool closedAtOnce(RawConn& conn, std::chrono::steady_clock::time_point sent) {
 		return conn.peerClosed() && millisSince(sent) < kServiceDeadlineMs;
 	}
 
+	// Whether the server closed the connection right after the response
+	// res to the request sent at sent: it said so (Connection: close), a
+	// request sent after it is not answered, and the stream ends at once.
+	// A server that kept the connection open would answer that request.
 	inline bool closedAfter(RawConn& conn, const Response& res, std::chrono::steady_clock::time_point sent) {
 		if (res.headers.find("Connection: close\r\n") == std::string::npos) {
 			return false;
@@ -396,6 +427,7 @@ namespace testsupport {
 		::send(conn.fd(), probe.data(), probe.size(), MSG_NOSIGNAL);
 		return closedAtOnce(conn, sent);
 	}
+
 	// One request on a fresh connection.
 	inline Response oneShot(int port, const std::string& data, int timeoutSec = 120) {
 		RawConn conn;

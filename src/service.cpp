@@ -33,6 +33,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "thread_pool.h"
 #include "utility.h"
 #include "hex.h"
+#include "log.h"
 #include <stdexcept>
 #include <locale>
 #include <iostream>
@@ -57,6 +58,9 @@ namespace randomx {
 	using RandomxHash = std::array<char, RANDOMX_HASH_SIZE>;
 
 	bool Service::run(const char* hostname, int port) {
+		data_->server_.set_error_logger([](const std::string& message) {
+			logLine("http: " + message);
+		});
 		return data_->server_.listen(hostname, port);
 	}
 
@@ -66,6 +70,10 @@ namespace randomx {
 
 	void Service::setKeepAliveTimeout(int seconds) {
 		data_->server_.set_keep_alive_timeout(seconds);
+	}
+
+	unsigned long Service::acceptFailures() const {
+		return data_->server_.accept_failures();
 	}
 
 	Service::~Service() {
