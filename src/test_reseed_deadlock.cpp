@@ -68,10 +68,14 @@ namespace {
 	// as a failure too rather than hanging the build/CI forever.
 	constexpr int kHardWatchdogSeconds = 240;
 
-	// Per-HTTP-call socket timeout. The original 8 s bound could expire
-	// during concurrent cache builds under a sanitizer. This is a safety
-	// net only, with room for the /seed calls and the GET /info after them
-	// to time out in turn before the outer watchdog fires.
+	// Per-HTTP-call socket timeout. Slots are built one at a time, so the
+	// last of the kWorkerThreads concurrent /seed calls is answered only
+	// after kWorkerThreads cache builds, one after another. Under
+	// ThreadSanitizer one build takes about 3 s on a 4-vCPU machine, which
+	// made an 8 s timeout fail about 40% of the time. A safety net only:
+	// far longer than kWorkerThreads such builds on a loaded machine, but
+	// far shorter than "hang forever". The watchdog above leaves room for
+	// the /seed calls and the GET /info after them to time out in turn.
 	constexpr int kClientTimeoutSeconds = 60;
 
 	// How long the server may take to answer its first request: a safety
