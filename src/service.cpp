@@ -711,7 +711,7 @@ namespace randomx {
 				// this request is answered when that build is done (or
 				// joins a build of the same seed already queued or
 				// running). No thread waits for it.
-				auto result = data_->slots_.seed(std::string(body.data(), body.size()), [out, slots](uint64_t waiter) -> SeedSlots::SeedCallback {
+				auto result = data_->slots_.seed(std::string(body.begin(), body.end()), [out, slots](uint64_t waiter) -> SeedSlots::SeedCallback {
 					std::function<void()> done = out->defer();
 					// A build can take longer than a client waits (go-xmr-lib
 					// 1.1.0 gives up after 10 s and sends the seed again
