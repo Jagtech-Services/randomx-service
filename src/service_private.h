@@ -186,6 +186,14 @@ namespace randomx {
 					}
 				}
 			}
+
+			// Hash workers create their virtual machines before a seed is
+			// requested. In light mode the VM requires an initialized cache;
+			// seeding slot zero with the empty key also makes that first seed
+			// safe when a VM keeps its initial cache binding.
+			if (!(flags_ & RANDOMX_FLAG_FULL_MEM)) {
+				randomx_init_cache(slots_[0].cache, "", 0);
+			}
 		}
 
 		~ServicePrivate() {
