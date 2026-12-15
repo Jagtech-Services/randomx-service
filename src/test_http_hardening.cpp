@@ -26,8 +26,11 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-// Empty inputs are valid RandomX inputs. Check real HTTP responses against
-// direct RandomX, then confirm the server remains responsive.
+// Malformed or oversized requests are answered with an error status and
+// never take the service down. Each case is checked by sending raw bytes
+// and then confirming the service still answers GET /info and hashes.
+//
+// Ported from the reproducers of the production readiness review.
 
 #include "test_support.h"
 
@@ -81,18 +84,22 @@ namespace {
 
 	void chunkedBodies() {
 		const std::string input = kInput;
+		// A well-formed chunked body is read and hashed.
 		{
 			Response res = oneShot(port, chunkedHead() + chunk(input.substr(0, 10)) + chunk(input.substr(10)) + "0\r\n\r\n", 30);
 			check(res.status == 200 && res.body == kHashA, "chunked body: status " + std::to_string(res.status) + ", body " + res.body);
 		}
+		// A chunk-size line with an extension is still well formed.
 		{
 			Response res = oneShot(port, chunkedHead() + hexSize(input.size()) + ";name=value\r\n" + input + "\r\n0\r\n\r\n", 30);
-			check(res.status == 200 && res.body == kHashA, "chunked body with an extension: status " + std::to_string(res.status));
+			check(res.status == 200 && res.body == kHashA, "chunked body with a chunk extension: status " + std::to_string(res.status));
 		}
+		// Used to throw std::invalid_argument from std::stoi and abort.
 		expectStatus(chunkedHead() + "zz\r\nabc\r\n0\r\n\r\n", 400, "chunk size 'zz'");
 		expectStatus(chunkedHead() + "\r\n", 400, "empty chunk size");
 		expectStatus(chunkedHead() + "-1\r\n", 400, "chunk size '-1'");
 		expectStatus(chunkedHead() + "12zz\r\n", 400, "chunk size '12zz'");
+		// Used to throw std::out_of_range.
 		expectStatus(chunkedHead() + "fffffffffffffffffffff\r\n", 400, "chunk size beyond 64 bits");
 		expectStatus(chunkedHead() + "3\r\nabcX\r\n0\r\n\r\n", 400, "chunk without its CRLF");
 		expectStatus(chunkedHead() + std::string(4096, '1') + "\r\n", 400, "overlong chunk-size line");
@@ -110,11 +117,21 @@ namespace {
 				"Content-Length: 3\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
 			expectStatus(request, 400, "two different Content-Length headers");
 		}
+		// Unchanged: a declared length over 20000 bytes is a 413.
 		expectStatus(postWithLength("30000", std::string(30000, 'x')), 413, "Content-Length 30000");
 		Response res = oneShot(port, postWithLength(std::to_string(std::string(kInput).size()), kInput), 30);
 		check(res.status == 200 && res.body == kHashA, "Content-Length body: status " + std::to_string(res.status));
 	}
 
+	// "At once" below means before the request's deadline
+	// (kServiceDeadlineMs after its first byte): an error answer needs no
+	// more of the request, and a server that waited for more would answer,
+	// if at all, only at the deadline. The time is taken before the request
+	// is sent, so such a server cannot pass however fast the machine is.
+
+	// A POST without Content-Length or Transfer-Encoding. With halfClose the
+	// client closes its sending side after the body, as a client relying on
+	// that to end its body would.
 	Response postWithoutLength(const std::string& body, bool halfClose, long long& ms) {
 		RawConn conn;
 		if (!conn.open(port, 30)) {
@@ -124,7 +141,9 @@ namespace {
 			"RandomX-Seed: " + toHex(kKeyA) + "\r\n\r\n" + body;
 		auto start = std::chrono::steady_clock::now();
 		conn.send(request);
-		if (halfClose) { shutdown(conn.fd(), SHUT_WR); }
+		if (halfClose) {
+			shutdown(conn.fd(), SHUT_WR);
+		}
 		Response res = conn.read();
 		ms = millisSince(start);
 		if (res.status != -1) {
@@ -134,12 +153,17 @@ namespace {
 	}
 
 	void bodyLimits() {
-		std::string chunks;
-		for (int i = 0; i < 64; ++i) {
-			chunks += chunk(std::string(1024, 'x'));
+		// 20000 bytes in total is the limit, however the body is sent.
+		{
+			std::string body;
+			for (int i = 0; i < 64; ++i) {
+				body += chunk(std::string(1024, 'x'));
+			}
+			expectStatus(chunkedHead() + body + "0\r\n\r\n", 413, "chunked body of 64 KiB in 1 KiB chunks");
 		}
-		expectStatus(chunkedHead() + chunks + "0\r\n\r\n", 413, "chunked body of 64 KiB in 1 KiB chunks");
 		expectStatus(chunkedHead() + chunk(std::string(30000, 'x')) + "0\r\n\r\n", 413, "one chunk of 30000 bytes");
+		// A chunk that declares 4 GiB is refused once the limit is
+		// reached, not read to its end.
 		expectStatus(chunkedHead() + "ffffffff\r\n" + std::string(30000, 'x'), 413, "chunk declaring 4 GiB");
 		{
 			std::string body;
@@ -149,19 +173,28 @@ namespace {
 			Response res = oneShot(port, chunkedHead() + body + "0\r\n\r\n", 30);
 			check(res.status == 200 && res.body.size() == 64, "chunked body of exactly 20000 bytes: status " + std::to_string(res.status));
 		}
+		// Without Content-Length or Transfer-Encoding a body cannot be
+		// delimited: 411 at once. Such bodies used to be read until the
+		// client closed its side, holding an I/O thread for up to 5 s (then a
+		// 400) when it did not.
+		const char* const cases[] = { "", "small body", "body of 30000 bytes" };
 		const std::string bodies[] = { std::string(), std::string(kInput), std::string(30000, 'x') };
 		for (int i = 0; i < 3; ++i) {
 			for (int halfClose = 0; halfClose < 2; ++halfClose) {
 				long long ms = 0;
 				Response res = postWithoutLength(bodies[i], halfClose != 0, ms);
-				check(res.status == 411 && ms < kServiceDeadlineMs,
-					"body without framing answered 411 before its deadline: status " + std::to_string(res.status) +
-					", elapsed " + std::to_string(ms));
+				std::string what = std::string(i == 0 ? "no body" : cases[i]) + " without Content-Length" +
+					(halfClose ? ", sending side closed" : "");
+				check(res.status == 411 && ms < kServiceDeadlineMs, what + ": status " + std::to_string(res.status) + " after " +
+					std::to_string(ms) + " ms, want 411 before the request's deadline");
 			}
 		}
 		expectAlive("bodies without Content-Length");
 	}
 
+	// RFC 9112 section 6.1: a request with both Transfer-Encoding and
+	// Content-Length is ambiguous, and whatever a proxy that frames by
+	// Content-Length forwards after it must not be served as a request.
 	void ambiguousFraming() {
 		std::string head = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x.randomx+bin\r\n"
 			"RandomX-Seed: " + toHex(kKeyA) + "\r\nTransfer-Encoding: chunked\r\n";
@@ -183,12 +216,13 @@ namespace {
 				smuggled;
 			RawConn conn10;
 			check(conn10.open(port, 10), "connect for HTTP/1.0 with Transfer-Encoding");
+			auto sent = std::chrono::steady_clock::now();
 			Response first = conn10.request(request);
 			check(first.status == 400, "HTTP/1.0 request with Transfer-Encoding: status " + std::to_string(first.status));
 			Response after = conn10.read();
 			check(after.status == -1, "a request after an HTTP/1.0 chunked body is not served: status " +
 				std::to_string(after.status));
-			check(conn10.peerClosed(2000), "the connection is closed after HTTP/1.0 with Transfer-Encoding");
+			check(closedAtOnce(conn10, sent), "the connection is closed after HTTP/1.0 with Transfer-Encoding");
 		}
 		expectAlive("HTTP/1.0 with Transfer-Encoding");
 	}
@@ -298,6 +332,7 @@ namespace {
 			Response res = oneShot(port, httpPost("/hash", kInput, kBin, headers, false), 30);
 			check(res.status == 400, "empty RandomX-Algorithm header: status " + std::to_string(res.status));
 		}
+		// Used to overflow the stack in std::regex (SIGSEGV) at ~100 KB.
 		expectStatus(hashWithHeader("X-Pad", std::string(100000, 'a')), 400, "header line of 100000 bytes");
 		expectStatus(hashWithHeader("X-Pad", std::string(1000000, 'a')), 400, "header line of 1000000 bytes");
 		expectStatus(hashWithHeader("X-Pad", std::string(9000, 'a')), 400, "header line of 9000 bytes");
@@ -312,6 +347,9 @@ namespace {
 			}
 			expectStatus(httpPost("/hash", kInput, kBin, headers, false), 400, "1000 header fields");
 		}
+		// Header values keep their meaning: surrounding white space is
+		// trimmed, names are case-insensitive, and an empty value is still
+		// a header (an empty RandomX-Algorithm is a 400).
 		{
 			std::string request = "POST /hash HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-type:application/x.randomx+bin\r\n"
 				"randomx-seed: \t" + toHex(kKeyA) + " \t\r\nX-Empty:\r\nConnection: close\r\nContent-Length: " +
@@ -320,6 +358,9 @@ namespace {
 			check(res.status == 200 && res.body == kHashA, "headers without spaces, in lower case, with an empty one: status " +
 				std::to_string(res.status));
 		}
+		// Unchanged: the request line ("GET <target> HTTP/1.1" and its CRLF)
+		// may hold 256 bytes; a longer one is a 414, and so is one too long
+		// to read at all.
 		{
 			std::string target = "/info?p=" + std::string(233, 'a');
 			std::string line = "GET " + target + " HTTP/1.1\r\n";
@@ -442,6 +483,46 @@ namespace {
 		expectAlive("empty lines before a request");
 	}
 
+	// The request line is a method, a target and a version with one space
+	// between them, and the target holds visible ASCII only. A target used
+	// to take any byte up to the LF: lines ending in a bare CR made one
+	// request with a long target here (a 404, connection kept) where a
+	// proxy that ends lines at a CR sees two requests.
+	void requestTargets() {
+		const std::string rest = " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		expectRefusedLine("GET /info HTTP/1.1\rHost: 127.0.0.1\r\rGET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+			"request whose first lines end in a bare CR");
+		expectRefusedLine("GET /in\rfo" + rest, "CR in the request target");
+		expectRefusedLine("GET /in fo" + rest, "space in the request target");
+		expectRefusedLine("GET /in\tfo" + rest, "tab in the request target");
+		expectRefusedLine("GET /in\x7f" "fo" + rest, "DEL in the request target");
+		expectRefusedLine("GET /in\x80" "fo" + rest, "byte 0x80 in the request target");
+		expectRefusedLine("GET /in\xc3\xa9" + rest, "UTF-8 in the request target");
+		expectRefusedLine(std::string("GET /in") + '\0' + "fo" + rest, "NUL in the request target");
+		expectRefusedLine("GET /info?a=\x01" + rest, "control character in the query");
+		expectRefusedLine("GET /info?a=b c" + rest, "space in the query");
+		expectRefusedLine("GET  /info" + rest, "two spaces after the method");
+		expectRefusedLine("GET /info  HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "two spaces before the version");
+		expectRefusedLine("GET /info HTTP/1.1 \r\nHost: 127.0.0.1\r\n\r\n", "space after the version");
+		expectRefusedLine("GET ?a=b" + rest, "request target without a path");
+		// Still fine: percent-encoded bytes, and a query, also an empty one
+		// (which used to be a 400).
+		{
+			RawConn conn;
+			check(conn.open(port, 30), "connect for well-formed targets");
+			const char* const targets[] = { "/info", "/inf%6f", "/info?", "/info?a=b&c=%20d", "/info?a=b?c" };
+			for (const char* target : targets) {
+				Response res = conn.request(httpGet(target));
+				check(res.status == 200, std::string("GET ") + target + ": status " + std::to_string(res.status));
+			}
+			Response res = conn.request(httpGet("/in%0d%0afo"));
+			check(res.status == 404, "GET /in%0d%0afo: status " + std::to_string(res.status) + ", want 404");
+			res = conn.request(httpGet("/info"));
+			check(res.status == 200, "GET /info on the same connection: status " + std::to_string(res.status));
+		}
+		expectAlive("request targets");
+	}
+
 	// The Connection header is a list of case-insensitive tokens (RFC 9110
 	// section 7.6.1). Only "close" and "Keep-Alive" written exactly so used
 	// to count.
@@ -494,16 +575,17 @@ int main() {
 	port = server.port();
 	check(oneShot(port, seedRequest(kKeyA)).status == 204, "POST /seed A");
 
+	emptyInputs();
 	chunkedBodies();
 	contentLengths();
 	bodyLimits();
 	ambiguousFraming();
-	emptyInputs();
 	headerLimits();
 	headLimit();
 	malformedHeaderLines();
 	contentCodings();
 	emptyLinesBeforeRequest();
+	requestTargets();
 	connectionTokens();
 
 	server.stop();

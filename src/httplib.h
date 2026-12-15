@@ -55,7 +55,10 @@
 // How long the server stops accepting after accept() ran out of file
 // descriptors or memory, before it tries again.
 #define CPPHTTPLIB_ACCEPT_BACKOFF_MSECOND 100
-// Poll deferred seed responses whose clients may leave before a build ends.
+// How often the server looks whether the clients of the deferred responses
+// it was asked to watch are still there (Response::close_when_client_gone),
+// and how long such a response has waited at least before its connection
+// is closed: the same second after which a queued hash is dropped.
 #define CPPHTTPLIB_WATCH_INTERVAL_MSECOND 250
 #define CPPHTTPLIB_WATCH_AFTER_MSECOND 1000
 #define CPPHTTPLIB_USE_POLL
@@ -327,8 +330,16 @@ struct Response {
   // has gone away. Only valid inside a Server handler, or for a deferred
   // response until it is sent; may be called from any thread.
   bool client_gone() const;
-  // Close a departed client's deferred connection after one second, and
-  // let its owner release the waiter attached to a seed build.
+  // For a deferred response that may wait long with nobody looking after
+  // its client: from now on the server closes the connection once the
+  // client has gone (as client_gone() tells) and the response has waited
+  // CPPHTTPLIB_WATCH_AFTER_MSECOND. The function defer() returned may
+  // still be called afterwards and then sends nothing. on_closed, if
+  // given, runs when the connection is closed for that reason (on the
+  // server's polling thread, with no lock of the server held, right before
+  // the socket is closed), so the caller can drop whatever it keeps for the
+  // response: nobody will read it. It does not run if the response is
+  // completed first. Only valid inside a Server handler, after defer().
   void close_when_client_gone(std::function<void()> on_closed = nullptr);
 
   Response()
@@ -453,7 +464,9 @@ public:
   void set_error_logger(std::function<void(const std::string &)> logger);
 
   void set_keep_alive_max_count(size_t count);
-  // Set before listen(). The default idle time is five seconds.
+  // How long an idle keep-alive connection waits for its next request
+  // before it is closed (default CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND). Set
+  // it before listen().
   void set_keep_alive_timeout(time_t sec);
   void set_payload_max_length(size_t length);
   // accept() calls that failed for lack of descriptors or memory since the
@@ -535,9 +548,13 @@ private:
   std::deque<std::shared_ptr<detail::ServerExchange>> completed_;
   std::deque<detail::ServerConnection *> readable_;
 
+  // Deferred exchanges whose connection is closed when the client has
+  // gone (Response::close_when_client_gone). The polling thread looks at
+  // them every CPPHTTPLIB_WATCH_INTERVAL_MSECOND while there are any.
   std::mutex watch_mutex_;
   std::list<std::weak_ptr<detail::ServerExchange>> watched_;
   std::atomic<bool> watching_;
+  // Used by the polling thread only.
   std::chrono::steady_clock::time_point next_watch_;
 
   // accept() backoff, used by the polling thread only (accept_failures_
@@ -2545,21 +2562,33 @@ inline bool is_interrupted(int err) {
 #endif
 }
 
-// The request line, for example "POST /hash HTTP/1.1\r\n".
-inline bool parse_request_line(const char *s, Request &req) {
+// The request line, for example "POST /hash HTTP/1.1\r\n": a method, the
+// request target and the version, with one space between them (RFC 9112
+// section 3). The target holds visible ASCII characters only (0x21 to
+// 0x7e, RFC 3986: anything else is percent-encoded), so the line holds
+// nothing but those and its two spaces. A target used to take anything up
+// to the LF: a request whose lines ended in a bare CR was read as one
+// request with a long target, where a proxy that ends lines at a CR sees
+// several. The query may be empty ("/info?"), which used to be refused.
+inline bool parse_request_line(const char *s, size_t len, Request &req) {
+  if (len < 2 || s[len - 2] != '\r' || s[len - 1] != '\n') { return false; }
+  for (size_t i = 0; i + 2 < len; ++i) {
+    auto c = static_cast<unsigned char>(s[i]);
+    if (c < 0x20 || c > 0x7e) { return false; }
+  }
+
   static std::regex re("(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) "
-                       "(([^?]+)(?:\\?(.+?))?) (HTTP/1\\.[01])\r\n");
+                       "(([^? ]+)(?:\\?([^ ]*))?) (HTTP/1\\.[01])\r\n");
 
   std::cmatch m;
-  if (std::regex_match(s, m, re)) {
+  if (std::regex_match(s, s + len, m, re)) {
     req.version = std::string(m[5]);
     req.method = std::string(m[1]);
     req.target = std::string(m[2]);
     req.path = detail::decode_url(m[3]);
 
     // Parse query text
-    auto len = std::distance(m[4].first, m[4].second);
-    if (len > 0) { detail::parse_query_text(m[4], req.params); }
+    if (m[4].length() > 0) { detail::parse_query_text(m[4], req.params); }
 
     return true;
   }
@@ -2590,9 +2619,9 @@ inline bool parse_request_line(const char *s, Request &req) {
 //    it used to be skipped), and so is a bare LF anywhere: every line ends
 //    in CRLF, the blank one after the headers included
 //  - POST, PUT and PATCH bodies: Content-Length or Transfer-Encoding:
-//    chunked, at most payload_max_length bytes of content, else 413. A
-//    declared length over the limit is answered from the headers at once;
-//    the body is not read.
+//    chunked, at most payload_max_length bytes of content, else 413. New: a
+//    declared length over the limit is a 413 at once; the body is not read
+//    (it used to be read and discarded first, however long it was).
 //  - new: both Transfer-Encoding and Content-Length is a 400 (RFC 9112
 //    section 6.1: the framing is ambiguous, a request smuggled in the body
 //    must not be served), and so is Transfer-Encoding in an HTTP/1.0
@@ -2669,8 +2698,7 @@ public:
           // Answered once the headers have been read (and ignored).
           uri_too_long_ = true;
         } else {
-          std::string text(p, len);
-          if (!parse_request_line(text.c_str(), req)) { return fail(400); }
+          if (!parse_request_line(p, len, req)) { return fail(400); }
         }
         state_ = Headers;
         break;
@@ -3243,12 +3271,18 @@ public:
   }
 
   Server &server;
-  // The polling thread may close a departed client's connection while
-  // its seed build still holds the deferred response.
+  // The connection, until the response is written to it. Once the handler
+  // has deferred its response, conn_mutex guards it and client_left: the
+  // polling thread may close the connection of a watched exchange (see
+  // Server::close_watched_connections) while a thread completes it or asks
+  // whether the client has gone.
   std::mutex conn_mutex;
   ServerConnection *conn;
+  // The connection was closed because the client had gone.
   bool client_left;
   std::chrono::steady_clock::time_point watched_since;
+  // See Response::close_when_client_gone. Set before the exchange is
+  // watched; then used by the polling thread only.
   std::function<void()> on_client_left;
   Request req;
   Response res;
@@ -3887,9 +3921,14 @@ inline void Server::watch(const std::shared_ptr<detail::ServerExchange> &ex) {
   watching_ = true;
 }
 
-// A long seed build need not retain a descriptor and callback for a
-// client that has stopped waiting. Keep the exchange alive while its
-// callback runs, then close the socket with no server lock held.
+// Closes the connections of watched exchanges whose clients have gone. A
+// deferred response is otherwise looked at again only when it is completed,
+// and until then its connection stays open: with clients that give up
+// sooner than their responses take, and ask again on a new connection,
+// those add up to the descriptor limit. The exchange itself stays with
+// whoever completes it, and its response is then sent nowhere, unless the
+// exchange's on_client_left lets its owner drop it. Runs on the polling
+// thread.
 inline void Server::close_watched_connections() {
   if (!watching_) { return; }
   auto now = std::chrono::steady_clock::now();
@@ -3902,6 +3941,8 @@ inline void Server::close_watched_connections() {
     std::lock_guard<std::mutex> lock(watch_mutex_);
     for (auto it = watched_.begin(); it != watched_.end();) {
       bool keep = false;
+      // Not watched any more once it is completed (its response is about
+      // to be written) or was dropped unanswered.
       auto ex = it->lock();
       if (ex && !ex->completed) {
         std::lock_guard<std::mutex> conn_lock(ex->conn_mutex);
@@ -3923,6 +3964,9 @@ inline void Server::close_watched_connections() {
     }
     if (watched_.empty()) { watching_ = false; }
   }
+  // Their owners let go of the exchanges first (which are held here, so
+  // that none is destroyed inside its own callback): once a connection is
+  // seen closed, what was kept for its response is gone too.
   for (auto &ex : left) {
     std::function<void()> on_closed;
     on_closed.swap(ex->on_client_left);
@@ -4141,6 +4185,7 @@ inline void Server::finish(detail::ServerExchange &ex) {
     conn = ex.conn;
     ex.conn = nullptr;
   }
+  // Already answered, or closed because the client had gone.
   if (conn == nullptr) { return; }
 
   auto &res = ex.res;
