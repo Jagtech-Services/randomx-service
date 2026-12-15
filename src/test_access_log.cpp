@@ -53,6 +53,7 @@ namespace {
 	// addr "METHOD path" status size "referer": printable ASCII only, and
 	// no double quote other than the four around the two quoted fields.
 	bool wellFormed(const std::string& line) {
+		if (line.empty()) { return false; }
 		int quotes = 0;
 		for (unsigned char c : line) {
 			if (c < 0x20 || c > 0x7e) {
