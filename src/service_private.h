@@ -30,42 +30,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <cstdint>
 #include <atomic>
-#include <iostream>
 #include <climits>
+#include <memory>
 #include <string>
-#include <vector>
-#include <mutex>
 #include "../RandomX/src/randomx.h"
 #include "httplib.h"
+#include "seed_slots.h"
 #include "thread_pool.h"
 
 namespace randomx {
-
-	class Service;
-	class ServiceWorker;
-
-	// A single seed's worth of primed RandomX state. Multiple slots let the
-	// service hold several independent seeds concurrently instead of the
-	// original single-cache/single-dataset design, which forced a full
-	// (expensive, memory-hard) reseed any time a request's seed differed
-	// from whatever was currently active.
-	struct SeedSlot {
-		randomx_cache* cache = nullptr;
-		randomx_dataset* dataset = nullptr;
-		std::string seedHex;
-		bool initialized = false;
-		// Monotonically increasing "logical timestamp" of last use, drawn
-		// from ServicePrivate::lruClock_. Used to implement least-recently-
-		// used eviction across slots. Not a wall-clock value.
-		uint64_t lastUsed = 0;
-		// Incremented every time this slot's cache/dataset is rebuilt for a
-		// new seed. A worker VM remembers the generation it was last bound
-		// at, so it re-binds after an in-place reseed of the slot it is
-		// already pointing at. That matters in light (cache-only) mode with
-		// JIT, where the VM holds code compiled from the cache's superscalar
-		// programs and would otherwise keep hashing with the evicted seed.
-		uint64_t generation = 0;
-	};
 
 	// RandomX variants this service can compute. The cache and dataset are
 	// identical for both, so every seed slot serves either variant; only the
@@ -76,160 +49,68 @@ namespace randomx {
 		AlgorithmCount = 2,
 	};
 
+	// Who does what:
+	//  - The thread that calls Service::run() waits for socket events
+	//    (epoll on Linux, poll elsewhere) and accepts connections.
+	//    Connections that wait for their next request, for the rest of a
+	//    request or for room to send a response are parked there and cost
+	//    no thread.
+	//  - httplib's I/O threads take what has arrived on a connection,
+	//    without waiting for more, run the handler once a request is
+	//    complete and send what the socket takes of the response. /info,
+	//    /seed for a resident seed and every error answer complete right
+	//    there.
+	//  - /hash and /batch are queued to the hash pool (pool_), whose
+	//    workers each own virtual machines; the finished response goes back
+	//    to an I/O thread to be written.
+	//  - /seed for a seed that is not resident is handed to the slot
+	//    builder (slots_), which builds one slot at a time; the response is
+	//    written when that build is done.
+	// No thread ever waits for a client or for another request: waiting is
+	// done by parked connections and deferred responses, not by threads.
 	struct ServicePrivate {
 		static const int AutoFlags = INT_MAX;
 		// Default number of concurrently-held seed slots when the caller
 		// (main.cpp's -seeds flag) doesn't specify one explicitly.
 		static const size_t DefaultSeedSlots = 3;
 
-		ServicePrivate(int threads, int flags, size_t seedSlots = DefaultSeedSlots, int defaultAlgorithm = AlgorithmRx0)
-			:
-			threads_(threads),
-			initialized_(false),
-			hashes_(0),
-			defaultAlgorithm_(defaultAlgorithm),
-			currentSlot_(0),
-			lruClock_(0)
-		{
-			if (seedSlots == 0) {
-				seedSlots = 1;
-			}
-
-			bool autoFlags = flags == AutoFlags;
-			if (autoFlags) {
+		// The variant is chosen per request, never service-wide: flags
+		// describe memory and CPU features only, and RANDOMX_FLAG_V2 is
+		// added when the rx/2 virtual machines are created.
+		static int effectiveFlags(int flags) {
+			if (flags == AutoFlags) {
 				flags = randomx_get_flags() | RANDOMX_FLAG_FULL_MEM | RANDOMX_FLAG_LARGE_PAGES;
 			}
-			// The variant is chosen per request, never service-wide: flags_
-			// describes memory and CPU features only, and RANDOMX_FLAG_V2 is
-			// added when the rx/2 virtual machines are created.
-			flags &= ~RANDOMX_FLAG_V2;
+			return flags & ~RANDOMX_FLAG_V2;
+		}
 
-			// Probe allocation behavior using the first slot; the same flags
-			// are then reused (without re-probing) for the remaining slots,
-			// since RandomX flags are a service-wide setting, not a per-slot
-			// one.
-			randomx_cache* probeCache = randomx_alloc_cache((randomx_flags)flags);
-			if (autoFlags && probeCache == nullptr) {
-				std::cout << "RANDOMX_FLAG_LARGE_PAGES was not successful (randomx_cache)" << std::endl;
-				flags &= ~RANDOMX_FLAG_LARGE_PAGES;
-				probeCache = randomx_alloc_cache((randomx_flags)flags);
-			}
-			if (probeCache == nullptr) {
-				throw std::runtime_error("randomx_alloc_cache failed");
-			}
-
-			randomx_dataset* probeDataset = nullptr;
-			if (flags & RANDOMX_FLAG_FULL_MEM) {
-				probeDataset = randomx_alloc_dataset((randomx_flags)flags);
-				if (probeDataset == nullptr) {
-					if (autoFlags) {
-						std::cout << "RANDOMX_FLAG_LARGE_PAGES was not successful (randomx_dataset)" << std::endl;
-						flags &= ~RANDOMX_FLAG_LARGE_PAGES;
-						probeDataset = randomx_alloc_dataset((randomx_flags)flags);
-						if (probeDataset == nullptr) {
-							std::cout << "RANDOMX_FLAG_FULL_MEM was not successful" << std::endl;
-							flags &= ~RANDOMX_FLAG_FULL_MEM;
-						}
-					}
-					else {
-						throw std::runtime_error("randomx_alloc_dataset failed");
-					}
-				}
-			}
-			flags_ = (randomx_flags)flags;
-
-			slots_.resize(seedSlots);
-			slots_[0].cache = probeCache;
-			slots_[0].dataset = probeDataset;
-
-			for (size_t i = 1; i < seedSlots; ++i) {
-				// Slot 0 (the probe above) may get "lucky" and succeed with
-				// RANDOMX_FLAG_LARGE_PAGES even when the kernel's hugepage
-				// pool is nearly exhausted (e.g. right after a restart, with
-				// another process's pages not yet released). A later slot's
-				// allocation can still fail under that same flag. Mirror the
-				// probe's own graceful degradation here instead of throwing
-				// on the first failure: retry with large pages stripped
-				// (and, if the dataset alloc still fails, with full-mem
-				// stripped too) before giving up.
-				randomx_flags slotFlags = flags_;
-
-				slots_[i].cache = randomx_alloc_cache(slotFlags);
-				if (slots_[i].cache == nullptr && (slotFlags & RANDOMX_FLAG_LARGE_PAGES)) {
-					std::cout << "RANDOMX_FLAG_LARGE_PAGES was not successful (randomx_cache, seed slot " << i << ")" << std::endl;
-					slotFlags = (randomx_flags)(slotFlags & ~RANDOMX_FLAG_LARGE_PAGES);
-					slots_[i].cache = randomx_alloc_cache(slotFlags);
-				}
-				if (slots_[i].cache == nullptr) {
-					throw std::runtime_error("randomx_alloc_cache failed for seed slot");
-				}
-
-				if (flags_ & RANDOMX_FLAG_FULL_MEM) {
-					slots_[i].dataset = randomx_alloc_dataset(slotFlags);
-					if (slots_[i].dataset == nullptr && (slotFlags & RANDOMX_FLAG_LARGE_PAGES)) {
-						std::cout << "RANDOMX_FLAG_LARGE_PAGES was not successful (randomx_dataset, seed slot " << i << ")" << std::endl;
-						slotFlags = (randomx_flags)(slotFlags & ~RANDOMX_FLAG_LARGE_PAGES);
-						slots_[i].dataset = randomx_alloc_dataset(slotFlags);
-					}
-					if (slots_[i].dataset == nullptr) {
-						// Even plain-page allocation failed (genuine memory
-						// exhaustion, not just a hugepage shortage). Clear
-						// RANDOMX_FLAG_FULL_MEM service-wide -- Service::
-						// createMachine()/bindWorkerToSlot() branch on the
-						// shared flags_ (not a per-slot value) to decide
-						// whether to bind a dataset or a cache, so this slot
-						// running cache-only must be reflected globally to
-						// avoid handing a null dataset to randomx_vm_set_dataset.
-						std::cout << "RANDOMX_FLAG_FULL_MEM was not successful for seed slot " << i << std::endl;
-						flags_ = (randomx_flags)(flags_ & ~RANDOMX_FLAG_FULL_MEM);
-					}
-				}
-			}
-
-			// Hash workers create their virtual machines before a seed is
-			// requested. In light mode the VM requires an initialized cache;
-			// seeding slot zero with the empty key also makes that first seed
-			// safe when a VM keeps its initial cache binding.
-			if (!(flags_ & RANDOMX_FLAG_FULL_MEM)) {
-				randomx_init_cache(slots_[0].cache, "", 0);
-			}
+		ServicePrivate(size_t threads, int flags, size_t seedSlots, int defaultAlgorithm) :
+			slots_(seedSlots, effectiveFlags(flags), flags == AutoFlags, threads),
+			threads_(threads),
+			hashes_(0),
+			defaultAlgorithm_(defaultAlgorithm)
+		{
 		}
 
 		~ServicePrivate() {
-			for (auto& slot : slots_) {
-				if (slot.cache != nullptr) {
-					randomx_release_cache(slot.cache);
-				}
-				if (slot.dataset != nullptr) {
-					randomx_release_dataset(slot.dataset);
-				}
-			}
+			// Answer what is still waiting before the server goes away:
+			// /seed requests waiting for a build, then queued hashes.
+			slots_.stop();
+			pool_.reset();
 		}
 
-		std::vector<SeedSlot> slots_;
+		// Declared first: destroyed last, after everything that hashes
+		// against or waits for a slot.
+		SeedSlots slots_;
 		httplib::Server server_;
-		std::unique_ptr<ThreadPool> pool_;
-		randomx_flags flags_;
 		size_t threads_;
 		std::string origin_;
-		// Read by request handlers without slotsMutex_, written under it.
-		std::atomic<bool> initialized_;
 		std::atomic<uint64_t> hashes_;
 		// Variant used when a request carries no RandomX-Algorithm header.
 		int defaultAlgorithm_;
-
-		// Index of the most-recently activated slot. Used for backward
-		// compatibility with requests/clients that don't send a
-		// RandomX-Seed header (they get "whatever was primed last", exactly
-		// matching the pre-multi-slot behavior) and for the legacy `seed`
-		// field of GET /info.
-		size_t currentSlot_;
-
-		// Logical clock used to timestamp slot usage for LRU eviction.
-		// Guarded by slotsMutex_ together with the mutable fields of each
-		// SeedSlot (seedHex, initialized, lastUsed).
-		uint64_t lruClock_;
-		std::mutex slotsMutex_;
+		// Created by the Service constructor (its workers need the
+		// Service to create their virtual machines).
+		std::unique_ptr<ThreadPool> pool_;
 	};
 
 }

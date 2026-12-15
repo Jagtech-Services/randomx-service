@@ -50,6 +50,9 @@
 // How long the server stops accepting after accept() ran out of file
 // descriptors or memory, before it tries again.
 #define CPPHTTPLIB_ACCEPT_BACKOFF_MSECOND 100
+// Poll deferred seed responses whose clients may leave before a build ends.
+#define CPPHTTPLIB_WATCH_INTERVAL_MSECOND 250
+#define CPPHTTPLIB_WATCH_AFTER_MSECOND 1000
 #define CPPHTTPLIB_USE_POLL
 #if defined(__linux__) && !defined(CPPHTTPLIB_NO_EPOLL)
 #define CPPHTTPLIB_USE_EPOLL
@@ -311,6 +314,11 @@ struct Response {
   // Only valid inside a Server handler.
   std::function<void()> defer();
   bool is_deferred() const { return deferred_; }
+  // Only valid for a server response, including one still deferred.
+  bool client_gone() const;
+  // Close a departed client's deferred connection after one second, and
+  // let its owner release the waiter attached to a seed build.
+  void close_when_client_gone(std::function<void()> on_closed = nullptr);
 
   Response()
       : status(-1), content_provider_resource_length(0), exchange_(nullptr),
@@ -475,6 +483,8 @@ private:
   void expire_parked_connections();
   void close_connection(detail::ServerConnection *conn);
   void close_expired_connection(detail::ServerConnection *conn);
+  void watch(const std::shared_ptr<detail::ServerExchange> &ex);
+  void close_watched_connections();
   int next_timeout_ms();
   void log_error(const std::string &message);
 
@@ -513,6 +523,11 @@ private:
   bool io_running_;
   std::deque<std::shared_ptr<detail::ServerExchange>> completed_;
   std::deque<detail::ServerConnection *> readable_;
+
+  std::mutex watch_mutex_;
+  std::list<std::weak_ptr<detail::ServerExchange>> watched_;
+  std::atomic<bool> watching_;
+  std::chrono::steady_clock::time_point next_watch_;
 
   // accept() backoff, used by the polling thread only (accept_failures_
   // is also read by accept_failures()).
@@ -3027,7 +3042,7 @@ private:
 class ServerExchange : public std::enable_shared_from_this<ServerExchange> {
 public:
   ServerExchange(Server &server, ServerConnection *c)
-      : server(server), conn(c), last_connection(false),
+      : server(server), conn(c), client_left(false), last_connection(false),
         connection_close(false), completed(false) {}
 
   ~ServerExchange() {
@@ -3039,8 +3054,18 @@ public:
     ex->server.complete(ex);
   }
 
+  static void watch(const std::shared_ptr<ServerExchange> &ex) {
+    ex->server.watch(ex);
+  }
+
   Server &server;
+  // The polling thread may close a departed client's connection while
+  // its seed build still holds the deferred response.
+  std::mutex conn_mutex;
   ServerConnection *conn;
+  bool client_left;
+  std::chrono::steady_clock::time_point watched_since;
+  std::function<void()> on_client_left;
   Request req;
   Response res;
   bool last_connection;
@@ -3049,6 +3074,20 @@ public:
 };
 
 } // namespace detail
+
+inline bool Response::client_gone() const {
+  if (exchange_ == nullptr) { return false; }
+  std::lock_guard<std::mutex> lock(exchange_->conn_mutex);
+  auto conn = exchange_->conn;
+  if (conn == nullptr) { return exchange_->client_left; }
+  return !conn->end_of_stream && detail::peer_closed(conn->sock);
+}
+
+inline void Response::close_when_client_gone(std::function<void()> on_closed) {
+  assert(exchange_ != nullptr && deferred_);
+  exchange_->on_client_left = std::move(on_closed);
+  detail::ServerExchange::watch(exchange_->shared_from_this());
+}
 
 inline std::function<void()> Response::defer() {
   assert(exchange_ != nullptr);
@@ -3063,7 +3102,7 @@ inline Server::Server()
       payload_max_length_(CPPHTTPLIB_PAYLOAD_MAX_LENGTH),
       io_thread_count_(CPPHTTPLIB_IO_THREAD_COUNT), is_running_(false),
       stop_requested_(false), svr_sock_(INVALID_SOCKET),
-      poller_(new detail::Poller()), io_running_(false),
+      poller_(new detail::Poller()), io_running_(false), watching_(false),
       accept_paused_(false), accept_failures_(0) {
 #ifndef _WIN32
   signal(SIGPIPE, SIG_IGN);
@@ -3435,6 +3474,11 @@ inline bool Server::listen_internal() {
     parked_.clear();
   }
   for (auto conn : parked) { close_connection(conn); }
+  {
+    std::lock_guard<std::mutex> lock(watch_mutex_);
+    watched_.clear();
+    watching_ = false;
+  }
 
   is_running_ = false;
   stop_requested_ = false;
@@ -3442,7 +3486,7 @@ inline bool Server::listen_internal() {
 }
 
 inline int Server::next_timeout_ms() {
-  int timeout = 1000;
+  int timeout = watching_ ? CPPHTTPLIB_WATCH_INTERVAL_MSECOND : 1000;
   if (accept_paused_) {
     auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                     accept_resume_ - std::chrono::steady_clock::now())
@@ -3493,6 +3537,7 @@ inline bool Server::poll_loop() {
     if (listener_ready && !accept_connections()) { return false; }
 
     expire_parked_connections();
+    close_watched_connections();
   }
 }
 
@@ -3652,6 +3697,57 @@ inline void Server::close_expired_connection(detail::ServerConnection *conn) {
   close_connection(conn);
 }
 
+inline void Server::watch(const std::shared_ptr<detail::ServerExchange> &ex) {
+  ex->watched_since = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(watch_mutex_);
+  watched_.push_back(ex);
+  watching_ = true;
+}
+
+// A long seed build need not retain a descriptor and callback for a
+// client that has stopped waiting. Keep the exchange alive while its
+// callback runs, then close the socket with no server lock held.
+inline void Server::close_watched_connections() {
+  if (!watching_) { return; }
+  auto now = std::chrono::steady_clock::now();
+  if (now < next_watch_) { return; }
+  next_watch_ =
+      now + std::chrono::milliseconds(CPPHTTPLIB_WATCH_INTERVAL_MSECOND);
+  std::vector<detail::ServerConnection *> gone;
+  std::vector<std::shared_ptr<detail::ServerExchange>> left;
+  {
+    std::lock_guard<std::mutex> lock(watch_mutex_);
+    for (auto it = watched_.begin(); it != watched_.end();) {
+      bool keep = false;
+      auto ex = it->lock();
+      if (ex && !ex->completed) {
+        std::lock_guard<std::mutex> conn_lock(ex->conn_mutex);
+        auto conn = ex->conn;
+        if (conn != nullptr) {
+          if (now - ex->watched_since >=
+                  std::chrono::milliseconds(CPPHTTPLIB_WATCH_AFTER_MSECOND) &&
+              !conn->end_of_stream && detail::peer_closed(conn->sock)) {
+            ex->conn = nullptr;
+            ex->client_left = true;
+            gone.push_back(conn);
+            if (ex->on_client_left) { left.push_back(ex); }
+          } else {
+            keep = true;
+          }
+        }
+      }
+      it = keep ? std::next(it) : watched_.erase(it);
+    }
+    if (watched_.empty()) { watching_ = false; }
+  }
+  for (auto &ex : left) {
+    std::function<void()> on_closed;
+    on_closed.swap(ex->on_client_left);
+    on_closed();
+  }
+  for (auto conn : gone) { close_connection(conn); }
+}
+
 inline void Server::log_error(const std::string &message) {
   if (error_logger_) {
     error_logger_(message);
@@ -3730,7 +3826,17 @@ inline void Server::serve(detail::ServerConnection *conn) {
         status = parser.status();
         break;
       }
-      if (result == detail::RequestParser::Complete) { break; }
+      if (result == detail::RequestParser::Complete) {
+        // A client that closes its sending side right after its request
+        // still reads the answer; note that now, so it is not taken for
+        // a client that went away later (see Response::client_gone). Also
+        // when more requests of it are buffered: it pipelined them before
+        // its end of stream, and reads every answer.
+        if (!conn->end_of_stream && detail::peer_closed(conn->sock)) {
+          conn->end_of_stream = true;
+        }
+        break;
+      }
       if (conn->end_of_stream) {
         // The client stopped sending in the middle of a request (or
         // before one).
@@ -3846,8 +3952,12 @@ inline void Server::handle(detail::ServerConnection *conn, int status) {
 }
 
 inline void Server::finish(detail::ServerExchange &ex) {
-  auto conn = ex.conn;
-  ex.conn = nullptr;
+  detail::ServerConnection *conn;
+  {
+    std::lock_guard<std::mutex> lock(ex.conn_mutex);
+    conn = ex.conn;
+    ex.conn = nullptr;
+  }
   if (conn == nullptr) { return; }
 
   auto &res = ex.res;
