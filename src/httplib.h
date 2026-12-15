@@ -36,6 +36,11 @@
 // in a message; anything beyond is a 414 (request line) or 400.
 #define CPPHTTPLIB_HEADER_MAX_LENGTH 8192
 #define CPPHTTPLIB_HEADER_MAX_COUNT 100
+// Most bytes of a request before its body: the request line, the header
+// lines and the blank line after them; more is a 431. Without it the two
+// limits above let every connection hold 100 lines of 8192 bytes until
+// its request deadline, and the number of connections is not limited.
+#define CPPHTTPLIB_REQUEST_HEAD_MAX_LENGTH (16u * 1024u)
 #define CPPHTTPLIB_REDIRECT_MAX_COUNT 20
 #define CPPHTTPLIB_PAYLOAD_MAX_LENGTH (20000u)
 #define CPPHTTPLIB_WRITE_TIMEOUT_SECOND 5
@@ -1453,7 +1458,8 @@ inline bool is_header_space(char c) {
 // is not the same as a missing one: an empty RandomX-Algorithm is a 400). A
 // line with no colon after the first character yields nothing and is
 // ignored, as before. This replaces a std::regex match whose recursion depth
-// grew with the line length.
+// grew with the line length. Used for the headers of responses the client
+// reads; the server reads those of requests with parse_request_header_line.
 inline bool parse_header_line(const char *line, size_t len, std::string &key,
                               std::string &val) {
   if (len < 2 || line[len - 2] != '\r' || line[len - 1] != '\n') {
@@ -1471,6 +1477,58 @@ inline bool parse_header_line(const char *line, size_t len, std::string &key,
   }
   size_t end = len;
   while (end > begin && is_header_space(line[end - 1])) {
+    --end;
+  }
+  key.assign(line, colon);
+  val.assign(line + begin, end - begin);
+  return true;
+}
+
+// The characters a header name may hold (tchar, RFC 9110 section 5.6.2).
+inline bool is_token_char(char c) {
+  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9')) {
+    return true;
+  }
+  switch (c) {
+  case '!': case '#': case '$': case '%': case '&': case '\'':
+  case '*': case '+': case '-': case '.': case '^': case '_':
+  case '`': case '|': case '~': return true;
+  default: return false;
+  }
+}
+
+// A header line of a request, read strictly (RFC 9112 section 5, RFC 9110
+// section 5): a name of token characters with the colon right after it, a
+// value without control characters other than HTAB, and CRLF. Any other
+// line makes the request a 400: a line without a colon or with an empty
+// name, white space (or anything else a name cannot hold) before the
+// colon, a line that starts with white space (obs-fold, a continuation of
+// the line before it), a line that ends in a bare LF, and CR or NUL in a
+// value. Such lines used to be skipped, so the service could read the
+// headers differently from a proxy in front of it ("Content-Length : 5").
+// The client keeps reading responses with parse_header_line.
+inline bool parse_request_header_line(const char *line, size_t len,
+                                      std::string &key, std::string &val) {
+  if (len < 2 || line[len - 2] != '\r' || line[len - 1] != '\n') {
+    return false;
+  }
+  len -= 2;
+  size_t colon = 0;
+  while (colon < len && is_token_char(line[colon])) {
+    ++colon;
+  }
+  if (colon == 0 || colon >= len || line[colon] != ':') { return false; }
+  for (size_t i = colon + 1; i < len; ++i) {
+    auto c = static_cast<unsigned char>(line[i]);
+    if (c != '\t' && (c < 0x20 || c == 0x7f)) { return false; }
+  }
+  size_t begin = colon + 1;
+  while (begin < len && (line[begin] == ' ' || line[begin] == '\t')) {
+    ++begin;
+  }
+  size_t end = len;
+  while (end > begin && (line[end - 1] == ' ' || line[end - 1] == '\t')) {
     --end;
   }
   key.assign(line, colon);
@@ -2489,6 +2547,12 @@ inline bool parse_request_line(const char *s, Request &req) {
 //    first CPPHTTPLIB_HEADER_MAX_LENGTH bytes is a 414 at once
 //  - header lines: at most CPPHTTPLIB_HEADER_MAX_LENGTH bytes each and
 //    CPPHTTPLIB_HEADER_MAX_COUNT of them, else 400
+//  - new: the request line and the header lines together hold at most
+//    CPPHTTPLIB_REQUEST_HEAD_MAX_LENGTH bytes, else 431, as soon as the
+//    bytes that break the limit are there
+//  - new: a malformed header line is a 400 (see parse_request_header_line;
+//    it used to be skipped), and so is a bare LF anywhere: every line ends
+//    in CRLF, the blank one after the headers included
 //  - POST, PUT and PATCH bodies: Content-Length or Transfer-Encoding:
 //    chunked, at most payload_max_length bytes of content, else 413. A
 //    declared length over the limit is answered from the headers at once;
@@ -2519,6 +2583,7 @@ public:
     status_ = -1;
     uri_too_long_ = false;
     header_lines_ = 0;
+    head_bytes_ = 0;
     remaining_ = 0;
     received_ = 0;
     consumed_ = 0;
@@ -2551,6 +2616,7 @@ public:
         if (line == LineIncomplete) { return NeedMore; }
         if (line == LineTooLong) { return fail(414); }
         consume(pos, len);
+        head_bytes_ = len;
         if (len > CPPHTTPLIB_REQUEST_URI_MAX_LENGTH) {
           // Answered once the headers have been read (and ignored).
           uri_too_long_ = true;
@@ -2563,9 +2629,16 @@ public:
       }
       case Headers: {
         auto line = find_line(p, avail, CPPHTTPLIB_HEADER_MAX_LENGTH, len);
-        if (line == LineIncomplete) { return NeedMore; }
         if (line == LineTooLong) { return fail(uri_too_long_ ? 414 : 400); }
+        // What has arrived of a line that is not complete yet counts too:
+        // the answer does not wait for the rest of it.
+        if ((line == LineFound ? len : avail) >
+            CPPHTTPLIB_REQUEST_HEAD_MAX_LENGTH - head_bytes_) {
+          return fail(uri_too_long_ ? 414 : 431);
+        }
+        if (line == LineIncomplete) { return NeedMore; }
         consume(pos, len);
+        head_bytes_ += len;
         if (len == 2 && p[0] == '\r') {
           if (uri_too_long_) { return fail(414); }
           auto result = start_body(payload_max_length);
@@ -2577,7 +2650,10 @@ public:
         }
         ++header_lines_;
         std::string key, val;
-        if (!uri_too_long_ && parse_header_line(p, len, key, val)) {
+        if (!parse_request_header_line(p, len, key, val)) {
+          return fail(uri_too_long_ ? 414 : 400);
+        }
+        if (!uri_too_long_) {
           req.headers.emplace(std::move(key), std::move(val));
         }
         break;
@@ -2724,6 +2800,8 @@ private:
   int status_;
   bool uri_too_long_;
   size_t header_lines_;
+  // Bytes of the request line and the header lines read so far.
+  size_t head_bytes_;
   // Body bytes still to come: of the body, or of the current chunk.
   uint64_t remaining_;
   // Body bytes received so far (chunked).
