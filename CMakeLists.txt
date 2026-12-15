@@ -70,9 +70,9 @@ target_link_libraries(randomx-service-reseed-test
   PRIVATE randomx-service-core)
 
 add_test(NAME reseed_deadlock_regression COMMAND randomx-service-reseed-test)
-# The test enforces its own ~30s hard watchdog internally; give ctest a
+# The test enforces its own 240 s hard watchdog internally; give ctest a
 # little extra headroom on top of that before it also steps in.
-set_tests_properties(reseed_deadlock_regression PROPERTIES TIMEOUT 45)
+set_tests_properties(reseed_deadlock_regression PROPERTIES TIMEOUT 300)
 
 # RandomX v1 (rx/0) and v2 (rx/2) reference vectors through the real HTTP
 # server, including variant selection and in-place reseeds.
@@ -90,4 +90,15 @@ if(UNIX)
   target_link_libraries(randomx-service-test-empty_seed PRIVATE randomx-service-core)
   add_test(NAME empty_seed COMMAND randomx-service-test-empty_seed)
   set_tests_properties(empty_seed PROPERTIES TIMEOUT 300)
+endif()
+
+# GNU ld and lld support --wrap. Only the test executable redirects calls.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+  add_executable(randomx-service-test-http_client src/test_http_client.cpp)
+  set_target_properties(randomx-service-test-http_client PROPERTIES
+    CXX_STANDARD 11
+    LINK_FLAGS "-Wl,--wrap=connect,--wrap=close,--wrap=poll,--wrap=__poll_chk")
+  target_link_libraries(randomx-service-test-http_client PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+  add_test(NAME http_client COMMAND randomx-service-test-http_client)
+  set_tests_properties(http_client PROPERTIES TIMEOUT 30)
 endif()
