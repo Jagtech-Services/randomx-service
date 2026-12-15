@@ -136,6 +136,12 @@ if(UNIX)
   add_test(NAME slow_clients COMMAND randomx-service-test-slow_clients)
   set_tests_properties(slow_clients PROPERTIES TIMEOUT 300)
 
+  add_executable(randomx-service-test-abandoned_requests src/test_abandoned_requests.cpp)
+  set_property(TARGET randomx-service-test-abandoned_requests PROPERTY CXX_STANDARD 11)
+  target_link_libraries(randomx-service-test-abandoned_requests PRIVATE randomx-service-core)
+  add_test(NAME abandoned_requests COMMAND randomx-service-test-abandoned_requests)
+  set_tests_properties(abandoned_requests PROPERTIES TIMEOUT 300)
+
   add_executable(randomx-service-test-oversized_bodies src/test_oversized_bodies.cpp)
   set_property(TARGET randomx-service-test-oversized_bodies PROPERTY CXX_STANDARD 11)
   target_link_libraries(randomx-service-test-oversized_bodies PRIVATE randomx-service-core)
@@ -177,6 +183,7 @@ if(UNIX)
   target_link_libraries(randomx-service-test-seed_waiters PRIVATE randomx-service-core)
   add_test(NAME seed_waiters COMMAND randomx-service-test-seed_waiters)
   set_tests_properties(seed_waiters PROPERTIES TIMEOUT 300)
+
 endif()
 
 # GNU ld and lld support --wrap. Only the test executable redirects calls.

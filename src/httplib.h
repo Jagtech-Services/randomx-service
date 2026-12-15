@@ -314,7 +314,13 @@ struct Response {
   // Only valid inside a Server handler.
   std::function<void()> defer();
   bool is_deferred() const { return deferred_; }
-  // Only valid for a server response, including one still deferred.
+  // Whether the client has closed or reset the connection since its request
+  // was read, so it will not read this response. A client that had already
+  // closed its sending side when the request was read (a half-close that
+  // marks the end of its requests, pipelined or not) is not counted; one
+  // whose half-close arrives later cannot be told apart from a client that
+  // has gone away. Only valid inside a Server handler, or for a deferred
+  // response until it is sent; may be called from any thread.
   bool client_gone() const;
   // Close a departed client's deferred connection after one second, and
   // let its owner release the waiter attached to a seed build.
