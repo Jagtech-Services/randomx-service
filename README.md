@@ -2,10 +2,56 @@
 
 RandomX Service provides a simple HTTP API to calculate [RandomX](https://github.com/tevador/RandomX) proof of work (PoW).
 
-This is a fork of [tevador/randomx-service](https://github.com/tevador/randomx-service) with two additions:
+This is a fork of [tevador/randomx-service](https://github.com/tevador/randomx-service) with these additions:
 
 * **RandomX v2.** Both `rx/0` (RandomX v1) and `rx/2` (RandomX v2) are served by the same instance. A request picks the variant with the `RandomX-Algorithm` header; `-algo` sets the one used when the header is absent.
 * **Several seeds at once.** The service keeps up to `-seeds` seeds initialized (3 by default) and a request picks one with the `RandomX-Seed` header, so verifying against the previous and the current seed no longer reinitializes the dataset each time. Each seed slot has its own cache and, in the default full-memory mode, its own 2080 MiB dataset: plan for about 2.3 GiB of memory per slot.
+* **Reseeding one slot at a time, without stopping the others.** A new seed is built into one slot while hashes with the seeds in the other slots keep being served.
+* **Connections are not tied to threads.** Any number of keep-alive connections can be open, and clients that send slowly or do not read their responses hold no thread; `-threads` only sets how many hashes are computed at once.
+
+## How it works
+
+### Connections and threads
+
+* One thread waits for network events (epoll on Linux, poll elsewhere) and accepts connections. Idle connections and connections waiting for input or output use no worker thread. The service closes an idle keep-alive connection after 5 seconds or after 5000 requests. A request has 5 seconds to arrive from its first byte. The service gives the socket 5 seconds to accept each response. See [deadlines](doc/API.md#deadlines) for resets and final responses.
+* Four I/O threads read requests from what has arrived and write responses as far as the socket takes them; they never wait for a client, and take at most 64 KiB from one connection before they serve the next one waiting. `GET /info`, every error answer and `POST /seed` for a seed that is already held are answered right there.
+* `-threads` hash workers, each with its own RandomX virtual machines, compute `/hash` and `/batch` requests first come, first served. A worker is busy only while it computes; it never waits for a client. A request that has waited at least a second and whose client has closed its connection (it timed out) is skipped instead of computed, or for a `/batch` stopped part way; `abandoned_requests` in `GET /info` counts these.
+* One builder thread builds seed slots, one at a time; in full-memory mode it spreads each dataset over `-threads` threads. On Linux, `-build-nice` can lower their priority relative to hashing (see Build priority below).
+
+So `-threads` does not have to match the number of clients or connections: set it to the number of CPU threads you want to spend on hashing (by default all of them). When more hashes are requested than workers are free, they wait in a queue in arrival order; `queued_hashes` in `GET /info` shows how many are waiting. In light mode a hash takes tens of milliseconds, in full-memory mode a few milliseconds.
+
+### Seed slots and reseeding
+
+Each slot is `empty`, `building` or `ready`, and holds one seed. `POST /seed` with a seed that is held returns at once. Otherwise the builder takes an empty slot, or the least recently used one, waits only for the hashes that are being computed with that slot at that moment, and rebuilds it. While it builds:
+
+* hashes with the seeds in the other slots are served as usual;
+* a hash with the seed being built (or waiting to be built), or with the seed the slot held before, is answered `422` at once: no hash waits for a build. Before the first seed has been built every hash is answered `403`, also while that first build is under way;
+* another `POST /seed` with the same seed waits for that build instead of starting a second one; a `POST /seed` with yet another seed is built after it. A client that gives up on a waiting `POST /seed` does not stop the build; its connection is closed and its request forgotten about a second after it has left, not kept until the build ends.
+
+A client that gets a `403` or `422` sends the seed with `POST /seed`, which joins the build in progress (or starts one) and returns once the seed is ready, and then retries the hash. go-xmr-lib does this by itself from version 1.2.0, which gives a `POST /seed` 2 minutes and a hash 10 seconds.
+
+go-xmr-lib 1.1.0 gives every request 10 seconds, `POST /seed` included, which is less than a full-memory build takes: its first `POST /seed` for a seed that has to be built times out while the build goes on, its calls fail in the meantime, and a later `POST /seed` joins the build and succeeds. It sends the seed by itself after a `403` only: a `422` for a seed that was evicted it returns as an error until its seed changes or it is restarted. Prefer 1.2.0 or later with this service.
+
+A full-memory build takes about 15 to 30 seconds on an idle 4-core machine, depending on `-threads` (see `last_build_ms` in `GET /info`); a light-mode build takes about a second.
+
+With `-seeds 2` or more, a pool can send the next seed with `POST /seed` before it is needed (in Monero the next RandomX seed is known 64 blocks, about two hours, before it takes effect), so the switch costs no wait: the current seed keeps being served while the next one builds. The default of 3 slots also keeps the previous seed for late shares.
+
+### Build priority
+
+By default, builds run at the same CPU priority as hashing (`-build-nice 0`). On Linux, setting `-build-nice` to 1 through 19 lowers the priority of the builder and dataset threads by raising their nice value by that amount (at most 19). This leaves more CPU time for hashes with resident seeds, but can make a waiting `POST /seed` take much longer. On other systems the option has no effect. Startup output shows the value in use (`Build nice: 0`).
+
+On the four-CPU load test for this release, three full-memory builds under saturated hashing took 20–23 seconds at nice 0 while resident seeds served 441–505 hashes/s. At nice 10, builds took 68–79 seconds while resident seeds served 721–831 hashes/s. With four additional busy loops in the service's CPU scheduling group, nice-10 builds took 213–303 seconds, exceeding go-xmr-lib 1.2.0's two-minute `POST /seed` timeout; nice-0 builds took 30–35 seconds. These figures are measurements on one test machine, not time limits. A nice-10 setting is useful when the next seed is pre-warmed well ahead of an epoch change and current-seed throughput matters more than build time.
+
+Keep `-seeds` at 3 or more so that seeds still in use are less likely to be evicted. After a restart or an epoch change without pre-warming, hashes for a missing seed receive `403` or `422` until a client sends it with `POST /seed`; that client waits for the build. Other programs can also compete with builders when the scheduler puts them in the same group as the service, including a container, a systemd unit with CPU control, or a session with autogroups. If a build exceeds the caller's timeout, keep the default nice 0 and measure whether the machine has enough CPU and memory for the expected load.
+
+### Memory
+
+Each slot holds a 256 MiB cache and, in full-memory mode, a 2080 MiB dataset: plan for about 2.3 GiB per slot plus a few MiB per hash worker. With the automatic flags (the default), if a slot's dataset cannot be allocated, the service falls back to light mode for all slots, releases the datasets it already allocated, and says so on standard error (`WARNING: full-memory mode is not available ...`), in its startup output (`Mode: LIGHT ...`) and in `GET /info` (`"mode": "light"`). Light mode works but every hash is several times slower. Flags given with `-flags` are used as given for every slot: if a slot's cache or dataset cannot be allocated with them, the service does not start and says which slot failed.
+
+### Limits
+
+* A request body may hold at most 20000 bytes (`413` otherwise) and must be sent with `Content-Length` or chunked (`411` otherwise); a request line at most 256 bytes (`414` otherwise), a header line at most 8 KiB, a request at most 100 header fields, and the request line and headers together at most 16 KiB (`431` otherwise). See [doc/API.md](doc/API.md) for the details.
+* Every connection uses a file descriptor. When the service runs out of them it stops accepting for 100 ms at a time, logs it once, and keeps serving the connections it has. Raise the open file limit (for example `LimitNOFILE=65536` in a systemd unit) to at least the number of connections you expect plus a few dozen.
 
 ## Use cases
 
@@ -42,12 +88,17 @@ Supported options:
   -flags <number>    Use specific RandomX flags (default: auto)
   -seeds <number>    Number of concurrently-held seed/cache/dataset slots (default: 3)
   -algo <string>     Algorithm for requests that do not name one: rx/0 or rx/2 (default: rx/0)
+  -build-nice <n>    Build seeds at a lower priority than hashing: nice +n, 0 to 19 (default: 0; Linux only)
   -origin <string>   Allow cross-origin requests from a specific web page
   -log               Log all HTTP requests to stdout
   -help              Display this message
 ```
 
-`-flags` takes the sum of the `randomx_flags` values from [randomx.h](RandomX/src/randomx.h) that describe memory and CPU features. `RANDOMX_FLAG_V2` (128) is ignored there: the variant is chosen per request.
+The service keeps no state and handles no signals: `SIGTERM` or `SIGINT` ends it at once, also in the middle of a build. A signal that is ignored when the service starts stays ignored: a program a non-interactive shell starts in the background (`randomx-service &` in a script) inherits `SIGINT` ignored, so stop that one with `SIGTERM`. Requests in flight then end with a connection error, a waiting `POST /seed` included, and a restarted service holds no seed until one is sent (every hash is a `403` until then). Clients are expected to retry; go-xmr-lib sends the seed again after a `403`.
+
+`-log` writes one line for each request: the client's address, the method and the path (percent-decoded) in double quotes, the status, the size of the response body and the `Referer` in double quotes. In the two quoted fields every byte outside printable ASCII, the double quote and the backslash are written as `\xHH`, so a request cannot add a line to the log or end a field early.
+
+`-threads` is the number of hash workers (hashes computed at once) and of threads that initialize a dataset; it does not limit the number of connections. `-flags` takes the sum of the `randomx_flags` values from [randomx.h](RandomX/src/randomx.h) that describe memory and CPU features; they are used as given, without the fallbacks of the automatic flags (see Memory above). `RANDOMX_FLAG_V2` (128) is ignored there: the variant is chosen per request.
 
 ## Testing
 
@@ -56,7 +107,47 @@ cd build
 ctest --output-on-failure
 ```
 
-The tests start the real HTTP server in-process in cache-only mode, so they need no dataset memory. `algorithm_reference_vectors` checks the RandomX v1 and v2 reference vectors for every way of selecting a variant; `reseed_deadlock_regression` covers concurrent `/seed` requests.
+The service tests run the HTTP server in-process and hash in light mode. They wait for observable changes such as a counter in `GET /info`, the state of a socket or a test hook holding a build or hash. These hooks are unavailable over HTTP. Tests check that other requests complete while the hook is held or before the relevant server deadline. Individual waits and the test suite have timeouts so a stalled test fails. Each server listens on a port the kernel chose.
+
+The tests cover these cases.
+
+* `http_client` checks that the test client closes a failed connection once and honors read timeouts on both single and repeated requests. This Linux test uses linker wrappers with GCC or Clang and needs no server.
+* `algorithm_reference_vectors`: the RandomX v1 and v2 reference vectors for every way of selecting a variant;
+* `reseed_deadlock_regression`: concurrent `/seed` requests for different new seeds;
+* `reseed_keepalive`: a client hashing over one keep-alive connection is served without interruption while another seed is built;
+* `many_connections`: 1024 concurrent keep-alive connections with 2 hash workers;
+* `slot_builds`: what is served while a slot builds, `/seed` requests joining a build, a failed build, and least-recently-used eviction;
+* `seed_being_built`: hashes for a seed that is being built are answered `403` or `422` at once and leave no connection behind, and a client that then sends the seed and retries gets its hash from a single build;
+* `http_hardening`: malformed, ambiguous and oversized requests (chunk sizes, `Content-Length`, `Transfer-Encoding`, long request lines and headers, malformed request lines and header lines, bare CRs and LFs, content codings, bodies over 20000 bytes, empty inputs);
+* `oversized_bodies`: a declared body over 20000 bytes is a `413` at once, and clients that keep sending one are cut off without the body being read;
+* `status_lines`: every status the service sends has its own reason phrase (`411 Length Required`, `414 URI Too Long`, `431 Request Header Fields Too Large`, ...);
+* `request_smuggling`: a `GET`, `HEAD`, `OPTIONS` or `DELETE` with a body is a `400` and closes the connection, so a request hidden in that body is never served;
+* `fd_exhaustion`: running out of file descriptors;
+* `light_fallback`: the fallback from full-memory to light mode with the automatic flags, and no fallback with explicit flags;
+* `slow_clients` checks that unfinished requests and stalled readers leave other clients responsive, stalled writes end in a reset at the deadline, and idle connections close normally.
+* `build_nice`: a build runs at the nice value set with `-build-nice` (unchanged by default, or above the rest of the service when requested), and no other thread's priority changes;
+* `empty_seed`: the empty seed, also as the first seed, is hashed like any other (in light mode with the JIT compiler it used to get wrong hashes);
+* `access_log`: the access log holds one well-formed line for each request, whatever its path and `Referer` hold;
+* `seed_waiters`: the connections of clients that gave up on a waiting `POST /seed` are closed while the build still runs, and the clients that wait are answered from that one build;
+* `abandoned_requests`: queued hashes of clients that went away are skipped, and clients still connected are answered, also when they closed their sending side together with their last request (pipelined or not).
+
+CI also runs them under ThreadSanitizer, under AddressSanitizer with UndefinedBehaviorSanitizer, and in an optimized build with assertions enabled (the Release build compiles them out, RandomX's included). To do the same locally, configure a separate build directory, for example:
+
+```
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread
+cmake --build build-tsan --parallel
+ctest --test-dir build-tsan --output-on-failure -E algorithm_reference_vectors
+```
+
+(The reference vector suite runs interpreted virtual machines, which take minutes under ThreadSanitizer.) For assertions:
+
+```
+cmake -S . -B build-assert -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g" "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g"
+cmake --build build-assert --parallel
+ctest --test-dir build-assert --output-on-failure
+```
 
 ## RandomX Service API
 
